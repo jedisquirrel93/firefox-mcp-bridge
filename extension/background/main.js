@@ -15,7 +15,6 @@ const MAX_BACKOFF_MS = 30_000;
 let ws = null;
 let backoff = MIN_BACKOFF_MS;
 let reconnectTimer = null;
-let consoleScript = null;
 let activeCommands = 0;
 let status = { state: 'starting', detail: '' };
 
@@ -49,19 +48,31 @@ function renderBadge() {
 // Only hook page consoles while connected, so nothing runs in pages when
 // the bridge is off.
 
-async function enableConsoleCapture() {
-  if (consoleScript) return;
-  consoleScript = await browser.contentScripts.register({
-    matches: ['<all_urls>'],
-    js: [{ file: '/content/console-capture.js' }],
-    runAt: 'document_start',
-  });
-}
+let captureWanted = false;
+let captureScript = null;
+let captureChange = Promise.resolve();
 
-async function disableConsoleCapture() {
-  const s = consoleScript;
-  consoleScript = null;
-  await s?.unregister();
+/**
+ * Changes run one at a time: registering isn't instant, and if the bridge is
+ * switched off meanwhile, the script must still end up unregistered.
+ */
+function setConsoleCapture(wanted) {
+  captureWanted = wanted;
+  captureChange = captureChange
+    .then(async () => {
+      if (captureWanted && !captureScript) {
+        captureScript = await browser.contentScripts.register({
+          matches: ['<all_urls>'],
+          js: [{ file: '/content/console-capture.js' }],
+          runAt: 'document_start',
+        });
+      } else if (!captureWanted && captureScript) {
+        const script = captureScript;
+        captureScript = null;
+        await script.unregister();
+      }
+    })
+    .catch((e) => console.warn('console capture unavailable', e));
 }
 
 // -------------------------------------------------------------- connection
@@ -86,7 +97,7 @@ function disconnect() {
     ws.close();
     ws = null;
   }
-  disableConsoleCapture();
+  setConsoleCapture(false);
   return session;
 }
 
@@ -138,7 +149,7 @@ async function connect() {
       ready = true;
       backoff = MIN_BACKOFF_MS;
       setStatus('connected', `port ${port}`);
-      enableConsoleCapture().catch((e) => console.warn('console capture unavailable', e));
+      setConsoleCapture(true);
       return;
     }
     if (ready && msg.type === 'request') handleRequest(socket, msg);
@@ -148,7 +159,7 @@ async function connect() {
     if (ws !== socket) return;
     ws = null;
     endSession();
-    disableConsoleCapture();
+    setConsoleCapture(false);
     if (event.code === 4003) {
       // Rejected: probably a server too old for this handshake. Anything on
       // the port could send this code, so don't give up for good.

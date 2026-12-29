@@ -6,6 +6,11 @@ import { ensureAllowed, ensureTabsAllowed, isBlank, mayDescribe, originOf, Permi
 
 const NAV_TIMEOUT_MS = 30_000;
 const MAX_SCREENSHOT_WIDTH = 1600;
+// A tab counts as loaded once it has been quiet for this long. Firefox reports
+// "complete" for a load that was interrupted, just before the next one starts.
+const QUIET_MS = 100;
+const HISTORY_START_MS = 2000; // going back or forward starts well within this
+const ACTION_REPLY_MS = 3000; // actions answer at once unless a dialog is open
 
 class CommandError extends Error {
   constructor(message, code = 'COMMAND_FAILED') {
@@ -43,7 +48,15 @@ async function allowedTab(tabId, action) {
   const tab = await resolveTab(tabId);
   if (!originOf(tab.url)) throw restricted(); // includes the start page, which shows history
   await ensureAllowed(tab.url, action);
-  const now = await resolveTab(tab.id);
+  let now = await resolveTab(tab.id);
+  if (now.discarded) {
+    // Firefox unloads idle tabs, and restores them unloaded after a restart.
+    assertSession(session);
+    const loaded = waitForLoad(tab.id);
+    await browser.tabs.reload(tab.id);
+    await loaded;
+    now = await resolveTab(tab.id);
+  }
   if (originOf(now.url) !== originOf(tab.url)) throw siteChanged();
   return { ...now, session };
 }
@@ -67,15 +80,17 @@ async function summariseTab(t) {
  * @param {browser.tabs.Tab} tab  From allowedTab. The operation only runs if
  *   the page is still on this tab's site: the tab may navigate at any await,
  *   so the check has to happen in the page, in the same script as the action.
+ * @param {number | null} replyMs  Throw NO_REPLY if the page takes longer.
  */
-async function runAgent(tab, op, args = {}) {
+async function runAgent(tab, op, args = {}, replyMs = null) {
   try {
     await browser.tabs.executeScript(tab.id, { file: '/content/agent.js', runAt: 'document_idle' });
     const code = `location.origin === ${JSON.stringify(originOf(tab.url))}
       ? window.__fmbAgent.run(${JSON.stringify(op)}, ${JSON.stringify(args)})
       : { __siteChanged: true }`;
     assertSession(tab.session);
-    const [result] = await browser.tabs.executeScript(tab.id, { code });
+    const running = browser.tabs.executeScript(tab.id, { code });
+    const [result] = await (replyMs ? withTimeout(running, replyMs) : running);
     if (result && result.__siteChanged) throw siteChanged();
     if (result && result.__error) throw new CommandError(result.__error, result.code || 'PAGE_ERROR');
     return result;
@@ -85,31 +100,148 @@ async function runAgent(tab, op, args = {}) {
   }
 }
 
-/** Resolve when the tab finishes loading (or after a timeout). */
-function waitForLoad(tabId, timeoutMs = NAV_TIMEOUT_MS) {
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new CommandError('The page did not reply.', 'NO_REPLY')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Run an agent operation that the page may answer with alert() or confirm(),
+ * which blocks the script until the user closes the dialog.
+ * @returns {Promise<{ value?: string, note?: string }>}
+ */
+async function act(tab, op, args) {
+  try {
+    return { value: await runAgent(tab, op, args, ACTION_REPLY_MS) };
+  } catch (err) {
+    if (err.code !== 'NO_REPLY') throw err;
+    return {
+      note: 'The page stopped responding during this action, most likely because it opened a dialog that the user has to answer in Firefox. The action probably went through, so check the page before repeating it.',
+    };
+  }
+}
+
+/**
+ * Resolve once the tab has finished loading: true, or false after a timeout.
+ * Call it before starting the load, or pass `started` if it's under way.
+ * @param {{ timeoutMs?: number, startMs?: number, started?: boolean }} [opts]
+ *   `startMs`: give up early if nothing at all happens within this time.
+ */
+function waitForLoad(tabId, { timeoutMs = NAV_TIMEOUT_MS, startMs, started = false } = {}) {
   return new Promise((resolve) => {
-    const done = (timedOut) => {
+    let quiet = null;
+    const done = (loaded) => {
       clearTimeout(timer);
-      browser.tabs.onUpdated.removeListener(listener);
-      resolve(!timedOut);
+      clearTimeout(startTimer);
+      clearTimeout(quiet);
+      browser.tabs.onUpdated.removeListener(onUpdated);
+      browser.tabs.onRemoved.removeListener(onRemoved);
+      resolve(loaded);
     };
-    const listener = (id, change) => {
-      if (id === tabId && change.status === 'complete') done(false);
+    const check = async () => {
+      const tab = await browser.tabs.get(tabId).catch(() => null);
+      if (!tab) done(false);
+      else if (tab.status === 'complete') done(true);
     };
-    const timer = setTimeout(() => done(true), timeoutMs);
-    browser.tabs.onUpdated.addListener(listener, { tabId, properties: ['status'] });
+    const onUpdated = () => {
+      clearTimeout(startTimer);
+      clearTimeout(quiet);
+      quiet = setTimeout(check, QUIET_MS);
+    };
+    const onRemoved = (id) => {
+      if (id === tabId) done(false);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    const startTimer = startMs ? setTimeout(() => done(false), startMs) : null;
+    browser.tabs.onUpdated.addListener(onUpdated, { tabId, properties: ['status', 'url'] });
+    browser.tabs.onRemoved.addListener(onRemoved);
+    if (started) onUpdated();
   });
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** After a click or keypress, wait for any navigation it triggered. */
-async function settleAfterAction(tabId, urlBefore) {
-  await sleep(300);
-  const tab = await browser.tabs.get(tabId);
-  if (tab.status === 'loading') await waitForLoad(tabId, 10_000);
-  const after = await browser.tabs.get(tabId);
-  return { navigated: after.url !== urlBefore, ...(await titleAndUrl(after)) };
+const withoutHash = (url) => url.split('#')[0];
+
+/**
+ * Why a finished load didn't bring up the page asked for, or null if it did.
+ * @param {string} requested  The address asked for.
+ * @param {string | null} before  The address the tab was on, if any.
+ * @param {number} since  When the load was started.
+ */
+async function loadProblem(tab, requested, before, since) {
+  if (!originOf(tab.url) || !(await mayDescribe(tab.url))) return null;
+  let created;
+  try {
+    [created] = await browser.tabs.executeScript(tab.id, { code: 'performance.timeOrigin', runAt: 'document_start' });
+  } catch {
+    // One of Firefox's own pages: an error page, which keeps the address that
+    // failed, or a viewer. The icon tells which, but arrives a little later.
+    for (let i = 0; i < 10; i++) {
+      const icon = (await browser.tabs.get(tab.id)).favIconUrl;
+      if (icon) {
+        const isError = icon.startsWith('chrome://global/skin/icons/') && !icon.endsWith('/pdf.svg');
+        return isError ? 'Firefox could not load this address and is showing an error page.' : null;
+      }
+      await sleep(100);
+    }
+    return null;
+  }
+  // Downloads and empty responses leave the old page in place. A redirect
+  // back to the same address looks alike, but makes a new document.
+  if (!before || tab.url !== before || withoutHash(new URL(requested).href) === withoutHash(before)) return null;
+  // Firefox rounds this time, by up to 17 ms when resisting fingerprinting.
+  if (created < since - 50) return 'The tab stayed on the page it was on: the address started a download or returned nothing to show.';
+  return null;
+}
+
+/**
+ * Add "https://" to an address given without a scheme, or "http://" on this
+ * computer, where development servers rarely have certificates.
+ */
+function withScheme(url) {
+  url = url.trim();
+  // "localhost:3000" looks like a scheme, but a port number follows the colon.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url) && !/^[^/:?#]+:\d+([/?#]|$)/.test(url)) return url;
+  const local = /^(localhost|[a-z0-9.-]+\.localhost|127\.\d+\.\d+\.\d+|\[::1\])([:/?#]|$)/i.test(url);
+  return `${local ? 'http' : 'https'}://${url}`;
+}
+
+/**
+ * Run an action in a page, then wait for any navigation it triggered and
+ * report where that led.
+ * @param {string} key  Name for the action's own result.
+ */
+async function actAndSettle(tab, key, op, args) {
+  const opened = [];
+  const onCreated = (t) => {
+    if (t.openerTabId === tab.id) opened.push(t.id);
+  };
+  browser.tabs.onCreated.addListener(onCreated);
+  let result;
+  try {
+    const { value, note } = await act(tab, op, args);
+    result = note ? { note } : { [key]: value };
+    await sleep(300);
+  } finally {
+    browser.tabs.onCreated.removeListener(onCreated);
+  }
+
+  const settled = async (id) => {
+    const t = await browser.tabs.get(id).catch(() => null);
+    if (t?.status !== 'loading') return t;
+    await waitForLoad(id, { timeoutMs: 10_000, started: true });
+    return browser.tabs.get(id).catch(() => null);
+  };
+  const [after, ...newTabs] = await Promise.all([tab.id, ...opened].map(settled));
+  if (after) Object.assign(result, { navigated: after.url !== tab.url }, await titleAndUrl(after));
+  else result.tabClosed = true;
+  const stillOpen = newTabs.filter(Boolean);
+  if (stillOpen.length) result.openedTabs = await Promise.all(stillOpen.map(summariseTab));
+  return result;
 }
 
 async function blobToDataUrl(blob) {
@@ -126,6 +258,14 @@ async function blobToDataUrl(blob) {
 const screenshotScale = new Map(); // tabId -> number
 browser.tabs.onRemoved.addListener((tabId) => screenshotScale.delete(tabId));
 
+/** Describe a tab after a load. `url` is the address asked for, if there was one. */
+async function loadResult(tabId, { loaded, url, before = null, since }) {
+  let tab = await resolveTab(tabId);
+  const problem = url && !isBlank(url) && loaded ? await loadProblem(tab, url, before, since) : null;
+  tab = await resolveTab(tabId);
+  return { ...(await summariseTab(tab)), loaded: loaded && !problem, ...(problem ? { note: problem } : {}) };
+}
+
 // --------------------------------------------------------------- commands
 
 export const commands = {
@@ -136,10 +276,13 @@ export const commands = {
   },
 
   async new_tab({ url }) {
-    if (url) await ensureAllowed(url, 'open a page');
-    const tab = await browser.tabs.create({ url: url || 'about:blank', active: true });
-    if (url) await waitForLoad(tab.id);
-    return summariseTab(await browser.tabs.get(tab.id));
+    if (!url || isBlank(url)) return summariseTab(await browser.tabs.create({ url: 'about:blank', active: true }));
+    url = withScheme(url);
+    await ensureAllowed(url, 'open a page');
+    const since = Date.now();
+    const { id } = await browser.tabs.create({ url, active: true });
+    const loaded = await waitForLoad(id, { started: true });
+    return loadResult(id, { loaded, url, since });
   },
 
   async select_tab({ tabId }) {
@@ -161,22 +304,34 @@ export const commands = {
     const tab = await resolveTab(tabId);
     // Start waiting only once permission is settled, so time spent on the
     // prompt doesn't count against the page load.
-    let loaded;
     if (url === 'back' || url === 'forward' || url === 'reload') {
       if (!isBlank(tab.url)) await allowedTab(tab.id, url === 'reload' ? 'reload a page' : 'move through the history of a tab');
-      loaded = waitForLoad(tab.id);
-      if (url === 'back') await browser.tabs.goBack(tab.id);
-      else if (url === 'forward') await browser.tabs.goForward(tab.id);
-      else await browser.tabs.reload(tab.id);
-    } else {
-      if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
-      await ensureAllowed(url, 'open a page');
-      loaded = waitForLoad(tab.id);
-      await browser.tabs.update(tab.id, { url });
+      if (url === 'reload') {
+        const loaded = waitForLoad(tab.id);
+        await browser.tabs.reload(tab.id);
+        return loadResult(tab.id, { loaded: await loaded });
+      }
+      let started = false;
+      const onUpdated = () => (started = true);
+      browser.tabs.onUpdated.addListener(onUpdated, { tabId: tab.id, properties: ['status', 'url'] });
+      try {
+        const loaded = waitForLoad(tab.id, { startMs: HISTORY_START_MS });
+        await (url === 'back' ? browser.tabs.goBack(tab.id) : browser.tabs.goForward(tab.id));
+        const finished = await loaded;
+        // Firefox doesn't say when there's nowhere to go; nothing happens.
+        if (!started) throw new CommandError(`Can't go ${url}: there is no page to go to in this tab's history.`, 'NO_HISTORY');
+        return await loadResult(tab.id, { loaded: finished });
+      } finally {
+        browser.tabs.onUpdated.removeListener(onUpdated);
+      }
     }
-    const finished = await loaded;
-    const after = await browser.tabs.get(tab.id);
-    return { ...(await summariseTab(after)), loaded: finished };
+    if (!isBlank(url)) url = withScheme(url);
+    await ensureAllowed(url, 'open a page');
+    const before = (await resolveTab(tab.id)).url;
+    const since = Date.now();
+    const loaded = waitForLoad(tab.id);
+    await browser.tabs.update(tab.id, { url });
+    return loadResult(tab.id, { loaded: await loaded, url, before, since });
   },
 
   async screenshot({ tabId }) {
@@ -234,25 +389,25 @@ export const commands = {
       x *= scale;
       y *= scale;
     }
-    const clicked = await runAgent(tab, 'click', { ref, x, y });
-    return { clicked, ...(await settleAfterAction(tab.id, tab.url)) };
+    return actAndSettle(tab, 'clicked', 'click', { ref, x, y });
   },
 
   async type({ tabId, ...args }) {
     const tab = await allowedTab(tabId, 'type on a page');
-    const typed = await runAgent(tab, 'type', args);
-    return { typed, ...(args.submit ? await settleAfterAction(tab.id, tab.url) : {}) };
+    if (args.submit) return actAndSettle(tab, 'typed', 'type', args);
+    const { value, note } = await act(tab, 'type', args);
+    return note ? { note } : { typed: value };
   },
 
   async select_option({ tabId, ...args }) {
     const tab = await allowedTab(tabId, 'choose options on a page');
-    return { selected: await runAgent(tab, 'selectOption', args) };
+    const { value, note } = await act(tab, 'selectOption', args);
+    return note ? { note } : { selected: value };
   },
 
   async press_key({ tabId, key }) {
     const tab = await allowedTab(tabId, 'press keys on a page');
-    const pressed = await runAgent(tab, 'pressKey', { key });
-    return { pressed, ...(await settleAfterAction(tab.id, tab.url)) };
+    return actAndSettle(tab, 'pressed', 'pressKey', { key });
   },
 
   async scroll({ tabId, ...args }) {
@@ -275,6 +430,7 @@ export const commands = {
         // The page may be mid-navigation, so keep polling. If it landed on
         // another site, that site needs permission too.
         if (err.code === 'CANCELLED') throw err;
+        await resolveTab(tab.id); // stop if the tab was closed
         if (err.code === 'SITE_CHANGED') tab = await allowedTab(tab.id, 'read a page');
       }
       await sleep(250);
