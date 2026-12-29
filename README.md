@@ -3,7 +3,7 @@
 Let an AI assistant such as [Claude Code](https://claude.com/claude-code), or any other
 [Model Context Protocol](https://modelcontextprotocol.io) client, read and control your
 **Firefox** tabs. It can navigate, read pages, click, type, scroll, take screenshots and
-read console logs. Every site needs your permission first.
+read console logs. Every site needs your permission first, and so does your tab list.
 
 It works with your existing Firefox: no Chromium, no Google services, and nothing runs in
 your pages unless the bridge is connected.
@@ -109,6 +109,10 @@ you visit, may try to hijack it.
   *Deny*, *Allow this session* or *Always allow*. Focus starts on *Deny*, and closing the
   window or waiting 60 seconds also counts as deny. Decisions can be revoked from the
   toolbar popup.
+- **Consent can't drift to another site.** A tab may navigate while a prompt is open, so
+  the page's origin is checked again inside the page, in the same script as the action.
+- **Your tab list is private too.** Listing, switching and closing tabs is a separate
+  permission, because titles and addresses reveal what you have open.
 - **Sensitive fields are off-limits.** `type` refuses password, payment-card and
   one-time-code fields, and `read_page` hides their values.
 - **Nothing runs when it's off.** Console capture is registered only while connected,
@@ -134,7 +138,8 @@ you visit, may try to hijack it.
   React and similar libraries notice the change. Rich-text editors get
   `execCommand('insertText')`, with a direct DOM fallback when the window isn't focused.
 - **Screenshots in CSS pixels.** Captures are scaled to the viewport size, so a point
-  read off the image can be passed straight to `click`, and the image stays small.
+  read off the image can be passed straight to `click`, and the image stays small. Windows
+  wider than 1600 px are scaled down further, and `click` converts positions back.
 
 ## Limitations
 
@@ -156,7 +161,8 @@ npm run dev         # launch Firefox with the extension, auto-reloading on chang
 
 The end-to-end test starts the real MCP server over stdio and loads the extension into
 headless Firefox with a throwaway profile. It then drives a fixture page through every
-tool. For tests, a git-ignored `extension/config.json` can preset the token, port and
+tool. A second run (`e2e/permissions.js`) answers the permission prompts from a script to
+test denials, slow approvals and tabs that change site mid-prompt. For tests, a git-ignored `extension/config.json` can preset the token, port and
 allowed sites.
 
 ```
@@ -168,7 +174,7 @@ extension/
 server/
   src/          bridge (WebSocket + auth), MCP tool definitions, entry point
   test/         unit tests
-e2e/            headless-Firefox end-to-end test and fixture page
+e2e/            headless-Firefox end-to-end tests and fixture page
 ```
 
 ## License

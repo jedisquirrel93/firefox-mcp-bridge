@@ -39,7 +39,7 @@ function renderSites(list, items, onRemove, emptyText) {
     const origin = typeof item === 'string' ? item : item.origin;
     const li = document.createElement('li');
     const name = document.createElement('span');
-    name.textContent = origin;
+    name.textContent = origin === 'tabs:' ? 'Tab list (see, switch, close)' : origin;
     if (item.tag) {
       const tag = document.createElement('span');
       tag.className = 'tag';

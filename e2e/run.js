@@ -11,98 +11,21 @@
 // 5. Drives the fixture through MCP tool calls and checks the results.
 
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import webExt from 'web-ext';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { join } from 'node:path';
+import { launch, makeSteps, root, serve } from './harness.js';
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const firefoxBinary = process.env.FIREFOX_BIN || 'firefox';
-const headless = process.env.HEADFUL !== '1';
+const { step, finish } = makeSteps();
 
-function freePort() {
-  return new Promise((resolve) => {
-    const s = createServer().listen(0, '127.0.0.1', () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-  });
-}
-
-async function serveFixture() {
+async function main() {
   const fixture = await readFile(join(root, 'e2e/fixture.html'));
-  const server = createServer((req, res) => {
+  const { server: http, origin } = await serve((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
     if (req.url === '/page2.html') return res.end('<title>Page two</title><h1>Welcome to page two</h1>');
     res.end(fixture);
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { server, origin: `http://127.0.0.1:${server.address().port}` };
-}
-
-const results = [];
-async function step(name, fn) {
-  const t = Date.now();
-  try {
-    await fn();
-    results.push({ name, ok: true });
-    console.log(`  ✔ ${name} (${Date.now() - t} ms)`);
-  } catch (err) {
-    results.push({ name, ok: false });
-    console.log(`  ✖ ${name}\n      ${err.stack?.split('\n').slice(0, 3).join('\n      ')}`);
-  }
-}
-
-async function main() {
-  const token = randomBytes(32).toString('hex');
-  const port = await freePort();
-  const { server: http, origin } = await serveFixture();
-
-  const extDir = await mkdtemp(join(tmpdir(), 'fmb-ext-'));
-  await cp(join(root, 'extension'), extDir, { recursive: true });
-  await writeFile(join(extDir, 'config.json'), JSON.stringify({ token, port, enabled: true, alwaysAllowed: [origin] }));
-
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [join(root, 'server/src/index.js')],
-    env: { ...process.env, FMB_TOKEN: token, FMB_PORT: String(port) },
-    stderr: 'pipe',
-  });
-  const serverLog = [];
-  transport.stderr?.on('data', (d) => serverLog.push(d.toString()));
-  const client = new Client({ name: 'e2e', version: '0.0.0' });
-  await client.connect(transport);
-
-  console.log(`Launching ${headless ? 'headless ' : ''}Firefox…`);
-  const runner = await webExt.cmd.run(
-    {
-      sourceDir: extDir,
-      firefox: firefoxBinary,
-      args: headless ? ['--headless'] : [],
-      noInput: true,
-      noReload: true,
-      startUrl: ['about:blank'],
-    },
-    { shouldExitProgram: false },
-  );
-
-  const call = async (name, args = {}) => {
-    const res = await client.callTool({ name, arguments: args });
-    const text = res.content.find((c) => c.type === 'text')?.text ?? '';
-    if (res.isError) throw Object.assign(new Error(text), { toolError: true });
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
-    }
-    return { res, text, data: parsed };
-  };
+  const { call, waitForConnection, close } = await launch({ alwaysAllowed: [origin, 'tabs:'] });
 
   const refFor = (pageText, pattern) => {
     const line = pageText.split('\n').find((l) => pattern.test(l));
@@ -111,19 +34,7 @@ async function main() {
   };
 
   try {
-    // The extension connects on its own once Firefox has started.
-    await step('extension connects to the MCP server', async () => {
-      const deadline = Date.now() + 30_000;
-      for (;;) {
-        try {
-          await call('list_tabs');
-          return;
-        } catch (err) {
-          if (Date.now() > deadline) throw new Error(`never connected:\n${serverLog.join('')}\n${err.message}`);
-          await new Promise((r) => setTimeout(r, 500));
-        }
-      }
-    });
+    await step('extension connects to the MCP server', waitForConnection);
 
     let page;
     await step('navigate loads the fixture', async () => {
@@ -249,16 +160,10 @@ async function main() {
       assert.ok(!after.tabs.some((t) => t.id === tab.id));
     });
   } finally {
-    await runner.exit();
-    await client.close();
+    await close();
     http.close();
-    await rm(extDir, { recursive: true, force: true });
   }
-
-  const failed = results.filter((r) => !r.ok).length;
-  console.log(`\n${results.length - failed}/${results.length} passed`);
-  if (failed && process.env.DEBUG) console.log(serverLog.join(''));
-  process.exit(failed ? 1 : 0);
+  finish();
 }
 
 main().catch((err) => {

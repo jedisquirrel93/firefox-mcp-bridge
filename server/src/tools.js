@@ -3,9 +3,10 @@
 
 import { z } from 'zod';
 
-// Tab actions may wait up to 60 s for the user to answer a site-permission
-// prompt in Firefox, so the default timeout leaves room for that.
-const ACTION_TIMEOUT_MS = 90_000;
+// Actions may wait up to 60 s for the user to answer a permission prompt in
+// Firefox and then 30 s for a page to load, so the timeout leaves room for both.
+const PROMPT_TIMEOUT_MS = 60_000;
+const ACTION_TIMEOUT_MS = PROMPT_TIMEOUT_MS + 40_000;
 
 const tabId = z.number().int().optional().describe('Tab to act on. Defaults to the active tab in the focused window.');
 const ref = z.string().regex(/^e\d+$/).describe('Element reference from read_page, e.g. "e12".');
@@ -40,7 +41,7 @@ export const TOOLS = [
   {
     name: 'screenshot',
     description:
-      'Capture the visible part of a tab as an image. The image is scaled to CSS pixels, so x/y positions in it can be passed straight to click.',
+      'Capture the visible part of a tab as an image. x/y positions in the image can be passed straight to click.',
     input: { tabId },
   },
   {
@@ -57,7 +58,7 @@ export const TOOLS = [
   },
   {
     name: 'click',
-    description: 'Click an element by ref (from read_page), or at x/y CSS-pixel coordinates (from screenshot).',
+    description: 'Click an element by ref (from read_page), or at an x/y position in the latest screenshot of the tab (CSS pixels if there is none).',
     input: {
       tabId,
       ref: ref.optional(),
@@ -106,7 +107,8 @@ export const TOOLS = [
       ms: z.number().int().min(0).max(30_000).optional(),
       timeoutMs: z.number().int().min(100).max(60_000).default(10_000),
     },
-    timeoutMs: (a) => ACTION_TIMEOUT_MS + (a.timeoutMs ?? 10_000),
+    // The page may move to a second site while waiting, which prompts again.
+    timeoutMs: (a) => ACTION_TIMEOUT_MS + PROMPT_TIMEOUT_MS + (a.timeoutMs ?? 10_000),
   },
   {
     name: 'console_logs',
@@ -128,7 +130,7 @@ export function toContent(name, result) {
       { type: 'image', data, mimeType },
       {
         type: 'text',
-        text: `Screenshot of tab ${result.tabId} (${result.width}x${result.height} CSS px, scroll y=${result.scrollY}): ${result.title}\n${result.url}`,
+        text: `Screenshot of tab ${result.tabId} (${result.width}x${result.height} px, scroll y=${result.scrollY}): ${result.title}\n${result.url}`,
       },
     ];
   }

@@ -1,7 +1,7 @@
 // Command handlers. Each takes the params sent by the MCP server and
 // returns a JSON-serialisable result (or throws).
 
-import { ensureAllowed, PermissionError } from './sites.js';
+import { ensureAllowed, ensureTabsAllowed, originOf, PermissionError } from './sites.js';
 
 const NAV_TIMEOUT_MS = 30_000;
 const MAX_SCREENSHOT_WIDTH = 1600;
@@ -28,23 +28,41 @@ async function resolveTab(tabId) {
   return tab;
 }
 
-/** Resolve the tab and check the user allows acting on its site. */
+function siteChanged() {
+  return new CommandError('The tab moved to a different site before the action could run, so nothing was done. Try again.', 'SITE_CHANGED');
+}
+
+/**
+ * Resolve the tab and check the user allows acting on its site. A prompt can
+ * stay open for a minute, so make sure the tab is still on the site the user
+ * was asked about. runAgent checks once more inside the page.
+ */
 async function allowedTab(tabId, action) {
   const tab = await resolveTab(tabId);
   await ensureAllowed(tab.url, action);
-  return tab;
+  const now = await resolveTab(tab.id);
+  if (originOf(now.url) !== originOf(tab.url)) throw siteChanged();
+  return now;
 }
 
 function summariseTab(t) {
   return { id: t.id, windowId: t.windowId, active: t.active, title: t.title, url: t.url, status: t.status };
 }
 
-/** Inject the page agent (idempotent) and run one of its operations. */
-async function runAgent(tabId, op, args = {}) {
+/**
+ * Inject the page agent (idempotent) and run one of its operations.
+ * @param {browser.tabs.Tab} tab  From allowedTab. The operation only runs if
+ *   the page is still on this tab's site: the tab may navigate at any await,
+ *   so the check has to happen in the page, in the same script as the action.
+ */
+async function runAgent(tab, op, args = {}) {
   try {
-    await browser.tabs.executeScript(tabId, { file: '/content/agent.js', runAt: 'document_idle' });
-    const code = `window.__fmbAgent.run(${JSON.stringify(op)}, ${JSON.stringify(args)})`;
-    const [result] = await browser.tabs.executeScript(tabId, { code });
+    await browser.tabs.executeScript(tab.id, { file: '/content/agent.js', runAt: 'document_idle' });
+    const code = `(location.protocol === 'file:' ? 'file://' : location.origin) === ${JSON.stringify(originOf(tab.url))}
+      ? window.__fmbAgent.run(${JSON.stringify(op)}, ${JSON.stringify(args)})
+      : { __siteChanged: true }`;
+    const [result] = await browser.tabs.executeScript(tab.id, { code });
+    if (result && result.__siteChanged) throw siteChanged();
     if (result && result.__error) throw new CommandError(result.__error, result.code || 'PAGE_ERROR');
     return result;
   } catch (err) {
@@ -89,10 +107,16 @@ async function blobToDataUrl(blob) {
   });
 }
 
+// CSS pixels per image pixel in each tab's latest screenshot, so click can
+// turn a position in the image back into a position on the page.
+const screenshotScale = new Map(); // tabId -> number
+browser.tabs.onRemoved.addListener((tabId) => screenshotScale.delete(tabId));
+
 // --------------------------------------------------------------- commands
 
 export const commands = {
   async list_tabs() {
+    await ensureTabsAllowed();
     const tabs = await browser.tabs.query({});
     return { tabs: tabs.map(summariseTab) };
   },
@@ -105,6 +129,7 @@ export const commands = {
   },
 
   async select_tab({ tabId }) {
+    await ensureTabsAllowed();
     const tab = await resolveTab(tabId);
     await browser.tabs.update(tab.id, { active: true });
     await browser.windows.update(tab.windowId, { focused: true });
@@ -112,6 +137,7 @@ export const commands = {
   },
 
   async close_tab({ tabId }) {
+    await ensureTabsAllowed();
     const tab = await resolveTab(tabId);
     await browser.tabs.remove(tab.id);
     return { closed: tab.id };
@@ -119,15 +145,19 @@ export const commands = {
 
   async navigate({ url, tabId }) {
     const tab = await resolveTab(tabId);
-    const loaded = waitForLoad(tab.id);
+    // Start waiting only once permission is settled, so time spent on the
+    // prompt doesn't count against the page load.
+    let loaded;
     if (url === 'back' || url === 'forward' || url === 'reload') {
-      await ensureAllowed(tab.url, `${url} on this page`);
+      await allowedTab(tab.id, `${url} on this page`);
+      loaded = waitForLoad(tab.id);
       if (url === 'back') await browser.tabs.goBack(tab.id);
       else if (url === 'forward') await browser.tabs.goForward(tab.id);
       else await browser.tabs.reload(tab.id);
     } else {
       if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
       await ensureAllowed(url, `open ${url}`);
+      loaded = waitForLoad(tab.id);
       await browser.tabs.update(tab.id, { url });
     }
     const finished = await loaded;
@@ -142,14 +172,18 @@ export const commands = {
       await sleep(150); // let it paint
     }
     // Ask the page for its viewport so the image can be scaled to CSS
-    // pixels, making screenshot coordinates usable for click(x, y).
+    // pixels. Very wide windows are scaled further; click undoes that.
     let info = null;
     try {
-      info = await runAgent(tab.id, 'pageInfo');
-    } catch {
+      info = await runAgent(tab, 'pageInfo');
+    } catch (err) {
+      if (err.code === 'SITE_CHANGED') throw err;
       /* some pages can't be scripted; send the raw capture */
     }
     const raw = await browser.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+    // The capture is of whatever is showing, so check that's still this site.
+    const now = await resolveTab(tab.id);
+    if (!now.active || originOf(now.url) !== originOf(tab.url)) throw siteChanged();
     const bitmap = await createImageBitmap(await (await fetch(raw)).blob());
     let width = info?.viewportWidth || bitmap.width;
     let height = info?.viewportHeight || bitmap.height;
@@ -157,6 +191,7 @@ export const commands = {
       height = Math.round((height * MAX_SCREENSHOT_WIDTH) / width);
       width = MAX_SCREENSHOT_WIDTH;
     }
+    screenshotScale.set(tab.id, info ? info.viewportWidth / width : 1);
     const canvas = new OffscreenCanvas(width, height);
     canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
     const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
@@ -173,36 +208,41 @@ export const commands = {
 
   async read_page({ tabId, ...args }) {
     const tab = await allowedTab(tabId, 'read this page');
-    return { text: await runAgent(tab.id, 'readPage', args) };
+    return { text: await runAgent(tab, 'readPage', args) };
   },
 
   async click({ tabId, ref, x, y }) {
     if (!ref && (x == null || y == null)) throw new CommandError('Give either ref or both x and y.', 'BAD_ARGS');
     const tab = await allowedTab(tabId, 'click on this page');
-    const clicked = await runAgent(tab.id, 'click', { ref, x, y });
+    if (!ref) {
+      const scale = screenshotScale.get(tab.id) ?? 1;
+      x *= scale;
+      y *= scale;
+    }
+    const clicked = await runAgent(tab, 'click', { ref, x, y });
     return { clicked, ...(await settleAfterAction(tab.id, tab.url)) };
   },
 
   async type({ tabId, ...args }) {
     const tab = await allowedTab(tabId, 'type on this page');
-    const typed = await runAgent(tab.id, 'type', args);
+    const typed = await runAgent(tab, 'type', args);
     return { typed, ...(args.submit ? await settleAfterAction(tab.id, tab.url) : {}) };
   },
 
   async select_option({ tabId, ...args }) {
     const tab = await allowedTab(tabId, 'choose options on this page');
-    return { selected: await runAgent(tab.id, 'selectOption', args) };
+    return { selected: await runAgent(tab, 'selectOption', args) };
   },
 
   async press_key({ tabId, key }) {
     const tab = await allowedTab(tabId, 'press keys on this page');
-    const pressed = await runAgent(tab.id, 'pressKey', { key });
+    const pressed = await runAgent(tab, 'pressKey', { key });
     return { pressed, ...(await settleAfterAction(tab.id, tab.url)) };
   },
 
   async scroll({ tabId, ...args }) {
     const tab = await allowedTab(tabId, 'scroll this page');
-    return await runAgent(tab.id, 'scroll', args);
+    return await runAgent(tab, 'scroll', args);
   },
 
   async wait_for({ tabId, text, ms, timeoutMs = 10_000 }) {
@@ -211,13 +251,15 @@ export const commands = {
       return { waited: ms };
     }
     if (!text) throw new CommandError('Give text to wait for, or ms.', 'BAD_ARGS');
-    const tab = await allowedTab(tabId, 'read this page');
+    let tab = await allowedTab(tabId, 'read this page');
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       try {
-        if (await runAgent(tab.id, 'hasText', { text })) return { found: true, afterMs: Date.now() - start };
-      } catch {
-        /* page may be mid-navigation; keep polling */
+        if (await runAgent(tab, 'hasText', { text })) return { found: true, afterMs: Date.now() - start };
+      } catch (err) {
+        // The page may be mid-navigation, so keep polling. If it landed on
+        // another site, that site needs permission too.
+        if (err.code === 'SITE_CHANGED') tab = await allowedTab(tab.id, 'read this page');
       }
       await sleep(250);
     }
@@ -226,7 +268,7 @@ export const commands = {
 
   async console_logs({ tabId, level, clear }) {
     const tab = await allowedTab(tabId, 'read console messages');
-    return await runAgent(tab.id, 'consoleLogs', { level, clear });
+    return await runAgent(tab, 'consoleLogs', { level, clear });
   },
 };
 

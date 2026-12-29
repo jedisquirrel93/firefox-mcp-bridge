@@ -1,10 +1,14 @@
 // Per-site permission. Before the bridge touches a page's content, the
 // page's origin must be allowed. Unknown origins trigger a prompt window
 // with three choices: allow for this session, always allow, or deny.
+// Listing, switching and closing tabs is one more permission of the same kind.
 
 import { getSettings, setSettings } from './settings.js';
 
 const PROMPT_TIMEOUT_MS = 60_000;
+
+/** Stands in for an origin when asking about the tab list. No URL maps to it. */
+const TABS = 'tabs:';
 
 const sessionDecisions = new Map(); // origin -> 'allow' | 'deny'
 const openPrompts = new Map(); // origin -> Promise<boolean>
@@ -45,21 +49,31 @@ export async function ensureAllowed(url, action) {
   if (!origin) {
     throw new PermissionError(`The bridge can't act on ${url}: Firefox doesn't let extensions control internal pages.`, 'RESTRICTED');
   }
+  await requirePermission(origin, action);
+}
 
+/** Throw unless the user lets the bridge list, switch and close tabs. */
+export function ensureTabsAllowed() {
+  return requirePermission(TABS, 'manage your tabs');
+}
+
+/** @param {string} origin  A site's origin, or TABS. */
+async function requirePermission(origin, action) {
+  const name = origin === TABS ? 'your open tabs' : origin;
   const { alwaysAllowed } = await getSettings();
   if (alwaysAllowed.includes(origin)) return;
 
   const session = sessionDecisions.get(origin);
   if (session === 'allow') return;
   if (session === 'deny') {
-    throw new PermissionError(`You denied access to ${origin} for this session. Allow it again from the extension's toolbar menu.`);
+    throw new PermissionError(`You denied access to ${name} for this session. Allow it again from the extension's toolbar menu.`);
   }
 
   if (!openPrompts.has(origin)) {
     openPrompts.set(origin, prompt(origin, action).finally(() => openPrompts.delete(origin)));
   }
   if (!(await openPrompts.get(origin))) {
-    throw new PermissionError(`Access to ${origin} was denied.`);
+    throw new PermissionError(`Access to ${name} was denied.`);
   }
 }
 
