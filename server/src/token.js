@@ -2,7 +2,7 @@
 // Stored at $XDG_CONFIG_HOME/firefox-mcp-bridge/token (mode 0600).
 
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -18,6 +18,7 @@ export function tokenPath() {
 export function loadOrCreateToken() {
   if (process.env.FMB_TOKEN) return process.env.FMB_TOKEN;
   const path = tokenPath();
+  let damaged = false;
   try {
     const existing = readFileSync(path, 'utf8').trim();
     if (existing.length >= 32) {
@@ -25,12 +26,23 @@ export function loadOrCreateToken() {
       if (process.platform !== 'win32' && statSync(path).mode & 0o077) chmodSync(path, 0o600);
       return existing;
     }
+    damaged = true;
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
   }
   const token = randomBytes(32).toString('hex');
   mkdirSync(configDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(path, token + '\n', { mode: 0o600 });
-  chmodSync(path, 0o600);
-  return token;
+  // Several servers may do this at the same moment. Write a complete file and
+  // then put it in place, so they all end up with whichever came first.
+  const temp = `${path}.${randomBytes(6).toString('hex')}`;
+  writeFileSync(temp, token + '\n', { mode: 0o600, flag: 'wx' });
+  try {
+    if (damaged) renameSync(temp, path);
+    else linkSync(temp, path);
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+  } finally {
+    rmSync(temp, { force: true });
+  }
+  return readFileSync(path, 'utf8').trim();
 }

@@ -97,6 +97,15 @@ node server/src/index.js --print-token
 Click the extension's toolbar button, paste the token, and hit **Save**. The badge turns
 green (**ON**) whenever Claude Code is running.
 
+You can have several Claude Code sessions open: whichever one needs Firefox takes over the
+connection, once any action in progress has finished. They share your permissions too: a
+site you allow is allowed for all of them, and *Allow this session* lasts until Firefox
+closes.
+
+To replace the token, delete `~/.config/firefox-mcp-bridge/token`, print the new one and
+save it in the extension. The old token stops working at the next request, with no restart
+needed.
+
 ## Security model
 
 Browser control is powerful, so the design assumes other software, and the web pages
@@ -104,11 +113,13 @@ you visit, may try to hijack it.
 
 - **Local only.** The WebSocket listens on `127.0.0.1`, never on the network.
 - **Web pages can't connect.** Browsers attach the page's real `Origin` to WebSocket
-  handshakes, so the server rejects anything that isn't a `moz-extension://` origin.
+  handshakes, so the server rejects any origin that isn't `moz-extension://`. A program that
+  sends no origin can only ask to take over the port, and has to prove it knows the token.
 - **Both sides prove who they are.** The extension and server share a 256-bit token, kept
   in `~/.config/firefox-mcp-bridge/token` with mode `0600`. Each proves it knows the token
   with an HMAC over fresh random values, and the token itself is never sent. A program that
-  grabs the port first learns nothing and can't issue commands.
+  grabs the port first learns nothing and can't issue commands. A second session has to
+  prove the same thing before the first will hand over the port.
 - **Per-site consent.** The first time the client touches a site, Firefox shows a prompt:
   *Deny*, *Allow this session* or *Always allow*. Focus starts on *Deny*, and closing the
   window or waiting 60 seconds also counts as deny. Decisions can be revoked from the
@@ -188,7 +199,8 @@ The end-to-end test starts the real MCP server over stdio and loads the extensio
 headless Firefox with a throwaway profile. It then drives a fixture page through every
 tool. A second run (`e2e/permissions.js`) answers the permission prompts from a script to
 test denials, slow approvals and tabs that change site mid-prompt. A third
-(`e2e/security.js`) plays the attacker: a fake server, hostile pages and a manipulated client. For tests, a git-ignored `extension/config.json` can preset the token, port and
+(`e2e/security.js`) plays the attacker: a fake server, hostile pages and a manipulated client.
+A fourth (`e2e/sessions.js`) shares one Firefox between six servers. For tests, a git-ignored `extension/config.json` can preset the token, port and
 allowed sites.
 
 ```

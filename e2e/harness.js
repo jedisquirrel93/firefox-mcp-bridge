@@ -92,6 +92,29 @@ export function makeSteps() {
   };
 }
 
+/** An MCP server started over stdio, exactly as Claude Code would. */
+function makeServer(env) {
+  const transport = new StdioClientTransport({ command: process.execPath, args: [join(root, 'server/src/index.js')], env, stderr: 'pipe' });
+  const log = [];
+  transport.stderr?.on('data', (d) => log.push(d.toString()));
+  const client = new Client({ name: 'e2e', version: '0.0.0' });
+
+  const call = async (name, args = {}) => {
+    const res = await client.callTool({ name, arguments: args });
+    const text = res.content.find((c) => c.type === 'text')?.text ?? '';
+    if (res.isError) throw Object.assign(new Error(text), { toolError: true });
+    let data;
+    try {
+      data = JSON.parse(text.match(/<(untrusted-page-\w+)>\n([\s\S]*)\n<\/\1>/)?.[2] ?? text);
+    } catch {
+      data = text;
+    }
+    return { res, text, data };
+  };
+
+  return { call, log, start: () => client.connect(transport), stop: () => client.close() };
+}
+
 /**
  * @param {{ alwaysAllowed: string[], patch?: (extDir: string) => Promise<void>, firefoxArgs?: string[], startUrl?: string[], impostor?: (port: number) => Promise<() => Promise<void>> }} opts
  *   `patch` may edit the temporary copy of the extension before it loads. `impostor` holds the port while Firefox starts;
@@ -106,18 +129,11 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [], startUrl 
   await writeFile(join(extDir, 'config.json'), JSON.stringify({ token, port, enabled: true, alwaysAllowed }));
   await patch?.(extDir);
 
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [join(root, 'server/src/index.js')],
-    env: { ...process.env, FMB_TOKEN: token, FMB_PORT: String(port) },
-    stderr: 'pipe',
-  });
-  const serverLog = [];
-  transport.stderr?.on('data', (d) => serverLog.push(d.toString()));
-  const client = new Client({ name: 'e2e', version: '0.0.0' });
+  const main = makeServer({ ...process.env, FMB_TOKEN: token, FMB_PORT: String(port) });
+  const others = [];
 
   const releasePort = await impostor?.(port);
-  if (!impostor) await client.connect(transport);
+  if (!impostor) await main.start();
 
   console.log(`Launching ${headless ? 'headless ' : ''}Firefox…`);
   const runner = await webExt.cmd.run(
@@ -133,21 +149,10 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [], startUrl 
   );
   if (impostor) {
     await releasePort();
-    await client.connect(transport);
+    await main.start();
   }
 
-  const call = async (name, args = {}) => {
-    const res = await client.callTool({ name, arguments: args });
-    const text = res.content.find((c) => c.type === 'text')?.text ?? '';
-    if (res.isError) throw Object.assign(new Error(text), { toolError: true });
-    let data;
-    try {
-      data = JSON.parse(text.match(/<(untrusted-page-\w+)>\n([\s\S]*)\n<\/\1>/)?.[2] ?? text);
-    } catch {
-      data = text;
-    }
-    return { res, text, data };
-  };
+  const { call, log: serverLog } = main;
 
   /** The extension connects on its own once Firefox has started. */
   const waitForConnection = async () => {
@@ -165,10 +170,18 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [], startUrl 
 
   const close = async () => {
     await runner.exit();
-    await client.close();
+    await Promise.all([main, ...others].map((m) => m.stop()));
     await rm(extDir, { recursive: true, force: true });
     if (process.env.DEBUG) console.log(serverLog.join(''));
   };
 
-  return { call, waitForConnection, close, token };
+  /** Start another MCP server on the same port, as a second session would. */
+  const addSession = async () => {
+    const m = makeServer({ ...process.env, FMB_TOKEN: token, FMB_PORT: String(port) });
+    others.push(m);
+    await m.start();
+    return m;
+  };
+
+  return { call, waitForConnection, close, token, addSession, stopMain: main.stop };
 }

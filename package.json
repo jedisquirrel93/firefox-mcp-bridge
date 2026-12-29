@@ -5,7 +5,7 @@
   "scripts": {
     "postinstall": "npm --prefix server install",
     "test": "npm --prefix server test",
-    "test:e2e": "node e2e/run.js && node e2e/permissions.js && node e2e/security.js",
+    "test:e2e": "node e2e/run.js && node e2e/permissions.js && node e2e/security.js && node e2e/sessions.js",
     "lint": "web-ext lint --source-dir extension --ignore-files config.json",
     "dev": "web-ext run --source-dir extension",
     "build": "web-ext build --source-dir extension --artifacts-dir dist --ignore-files config.json --overwrite-dest",

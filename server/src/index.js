@@ -20,14 +20,15 @@ if (process.argv.includes('--print-token')) {
   process.exit(0);
 }
 
-const bridge = new Bridge({ token: loadOrCreateToken(), port, log });
+const bridge = new Bridge({ token: loadOrCreateToken, port, log });
 try {
   await bridge.start();
 } catch (err) {
-  // Keep serving MCP so tool calls can explain the problem instead of the
-  // client just seeing a dead server.
-  log(`Could not start bridge on port ${port}: ${err.message}`);
+  // Usually another session has the port. The first tool call will ask for
+  // it, or explain the problem.
+  log(`Not listening on port ${port} yet: ${err.message}`);
 }
+bridge.standBy();
 
 const server = new McpServer({ name: 'firefox-mcp-bridge', version: pkg.version });
 registerTools(server, bridge);
