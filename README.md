@@ -1,5 +1,7 @@
 # MCP Bridge for Firefox
 
+[![Tests](https://github.com/jedisquirrel93/firefox-mcp-bridge/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/jedisquirrel93/firefox-mcp-bridge/actions/workflows/tests.yml?query=branch%3Amain)
+
 Let an AI assistant such as [Claude Code](https://claude.com/claude-code), or any other
 [Model Context Protocol](https://modelcontextprotocol.io) client, read and control your
 **Firefox** tabs. It can navigate, read pages, click, type, scroll, take screenshots and
@@ -196,6 +198,8 @@ npm run test:e2e    # full stack in headless Firefox (set HEADFUL=1 to watch)
 npm run lint        # Mozilla's add-on linter
 npm run dev         # launch Firefox with the extension, auto-reloading on changes
 ```
+
+GitHub runs the tests and the linter on every pull request and every push to `main`.
 
 The end-to-end test starts the real MCP server over stdio and loads the extension into
 headless Firefox with a throwaway profile. It then drives a fixture page through every
