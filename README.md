@@ -69,6 +69,9 @@ Download [`mcp-bridge-for-firefox.xpi`](https://github.com/jedisquirrel93/firefo
 from the latest release. It's signed by Mozilla, so it stays installed. In Firefox, press
 **Ctrl+O** (**Cmd+O** on macOS), choose the file, and click **Add**.
 
+To update, install the new file the same way, without removing the old version first.
+Removing it deletes your saved token and site permissions.
+
 <details>
 <summary>Running from source, or signing your own build</summary>
 
