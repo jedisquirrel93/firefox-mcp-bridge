@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Bridge test fixture</title>
+    <style>
+      body { font-family: sans-serif; padding: 20px; }
+      .spacer { height: 2500px; }
+      [contenteditable] { border: 1px solid #999; padding: 4px; min-height: 1.5em; }
+    </style>
+  </head>
+  <body>
+    <h1>Fixture</h1>
+    <form id="signup">
+      <label>Full name <input id="name" name="name" type="text" /></label>
+      <label>Password <input id="pw" type="password" /></label>
+      <label>
+        Colour
+        <select id="colour">
+          <option value="r">Red</option>
+          <option value="g">Green</option>
+          <option value="b">Blue</option>
+        </select>
+      </label>
+      <button type="submit">Sign up</button>
+    </form>
+    <p id="result"></p>
+
+    <button id="delayed" type="button">Load more</button>
+    <p id="more"></p>
+
+    <div contenteditable="true" aria-label="Notes"></div>
+
+    <a href="/page2.html">Go to page two</a>
+
+    <div class="spacer"></div>
+    <p>Bottom of page</p>
+
+    <script>
+      console.log('hello from fixture', { n: 1 });
+      document.getElementById('signup').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const colour = document.getElementById('colour');
+        document.getElementById('result').textContent =
+          `Submitted: ${document.getElementById('name').value} / ${colour.options[colour.selectedIndex].text}`;
+      });
+      document.getElementById('delayed').addEventListener('click', () => {
+        console.warn('button clicked');
+        setTimeout(() => (document.getElementById('more').textContent = 'More content loaded'), 600);
+      });
+      setTimeout(() => {
+        throw new Error('deliberate test error');
+      }, 50);
+    </script>
+  </body>
+</html>

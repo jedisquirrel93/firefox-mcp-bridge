@@ -1,0 +1,166 @@
+# Firefox MCP Bridge
+
+Let an AI assistant such as [Claude Code](https://claude.com/claude-code), or any other
+[Model Context Protocol](https://modelcontextprotocol.io) client, read and control your
+**Firefox** tabs. It can navigate, read pages, click, type, scroll, take screenshots and
+read console logs. Every site needs your permission first.
+
+It works with your existing Firefox: no Chromium, no Google services, and nothing runs in
+your pages unless the bridge is connected.
+
+```
+┌─────────────┐  stdio (MCP)  ┌──────────────┐  WebSocket on 127.0.0.1  ┌───────────────────┐
+│ Claude Code │ ────────────▶ │  MCP server  │ ◀──────────────────────▶ │ Firefox extension │──▶ tabs
+│ (any client)│ ◀──────────── │  (Node.js)   │   origin check + token    │  (WebExtension)   │
+└─────────────┘               └──────────────┘                           └───────────────────┘
+```
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `list_tabs`, `new_tab`, `select_tab`, `close_tab` | Manage tabs |
+| `navigate` | Load a URL (or `back` / `forward` / `reload`) and wait for it to finish |
+| `read_page` | List links, buttons and fields with short refs like `[e12]`, and/or return the page text |
+| `click` | Click by ref, or at x/y coordinates taken from a screenshot |
+| `type`, `select_option`, `press_key` | Fill in forms |
+| `scroll` | Scroll the page or bring an element into view |
+| `screenshot` | Capture the visible area, scaled to CSS pixels so coordinates match `click` |
+| `wait_for` | Wait for text to appear, or for a fixed time |
+| `console_logs` | Read the page's console output and uncaught errors |
+
+Example `read_page` output:
+
+```
+Bridge test fixture
+http://127.0.0.1:41233/
+Viewport 1366x623, scrolled to y=0 of 3120
+
+Interactive elements (6):
+[e1] textbox(text) "Full name" value="Ada Lovelace"
+[e2] textbox(password) "Password"
+[e3] select "Colour" options=[Red | Green | *Blue]
+[e4] button "Sign up"
+[e5] editable "Notes"
+[e6] link "Go to page two" → /page2.html
+```
+
+## Setup
+
+Requires Node.js 20+ and Firefox 142+.
+
+```sh
+git clone https://github.com/jedisquirrel93/firefox-mcp-bridge.git
+cd firefox-mcp-bridge
+npm install
+```
+
+**1. Register the MCP server with Claude Code**
+
+```sh
+claude mcp add firefox -- node "$PWD/server/src/index.js"
+```
+
+**2. Install the extension**
+
+- *For development:* open `about:debugging#/runtime/this-firefox` → **Load Temporary
+  Add-on** → choose `extension/manifest.json`. Firefox removes it again on restart.
+- *To keep it installed:* regular Firefox only installs Mozilla-signed add-ons. Signing a
+  private ("unlisted") add-on is free and automatic. Create API keys at
+  <https://addons.mozilla.org/developers/addon/api/key/>, then:
+
+  ```sh
+  WEB_EXT_API_KEY=... WEB_EXT_API_SECRET=... npm run sign
+  ```
+
+  Open the `.xpi` that appears in `dist/` with Firefox to install it.
+
+**3. Connect them**
+
+```sh
+node server/src/index.js --print-token
+```
+
+Click the extension's toolbar button, paste the token, and hit **Save**. The badge turns
+green (**ON**) whenever Claude Code is running.
+
+## Security model
+
+Browser control is powerful, so the design assumes other software, and the web pages
+you visit, may try to hijack it.
+
+- **Local only.** The WebSocket listens on `127.0.0.1`, never on the network.
+- **Web pages can't connect.** Browsers attach the page's real `Origin` to WebSocket
+  handshakes, so the server rejects anything that isn't a `moz-extension://` origin.
+- **Shared secret.** The extension must send a 256-bit token as its first message within
+  5 seconds. The server compares it in constant time. The token lives in
+  `~/.config/firefox-mcp-bridge/token` with mode `0600`.
+- **Per-site consent.** The first time the client touches a site, Firefox shows a prompt:
+  *Deny*, *Allow this session* or *Always allow*. Focus starts on *Deny*, and closing the
+  window or waiting 60 seconds also counts as deny. Decisions can be revoked from the
+  toolbar popup.
+- **Sensitive fields are off-limits.** `type` refuses password, payment-card and
+  one-time-code fields, and `read_page` hides their values.
+- **Nothing runs when it's off.** Console capture is registered only while connected,
+  and the page agent is injected only when a command needs it. Private windows are
+  excluded unless you allow the add-on in them.
+- **Visible state.** The toolbar badge shows connected (green), busy (orange) or a
+  problem (red).
+
+## Design notes
+
+- **Manifest V2, on purpose.** Firefox still fully supports MV2. A persistent background
+  page keeps one long-lived WebSocket open, whereas Firefox's MV3 event pages can be
+  suspended when idle, which would drop the connection.
+- **Isolated page agent.** `content/agent.js` runs in the extension's content-script
+  world, so page scripts can't see or tamper with it. Element refs are kept in a
+  `WeakMap`, so they stay stable across reads and don't leak removed nodes.
+- **Console capture with `exportFunction`.** Content scripts can't normally see the
+  page's `console`. Firefox's `exportFunction` lets the extension install a wrapper that
+  page code calls directly. One subtlety: the arguments must be passed back with
+  `Reflect.apply` rather than `Function.prototype.apply`, because page code isn't allowed
+  to read arrays created on the extension side. The end-to-end test caught this.
+- **Framework-friendly typing.** Values are set through the prototype's `value` setter so
+  React and similar libraries notice the change. Rich-text editors get
+  `execCommand('insertText')`, with a direct DOM fallback when the window isn't focused.
+- **Screenshots in CSS pixels.** Captures are scaled to the viewport size, so a point
+  read off the image can be passed straight to `click`, and the image stays small.
+
+## Limitations
+
+- **Synthetic input.** Firefox extensions have no equivalent of Chrome's `debugger` API,
+  so clicks and keys are dispatched from JavaScript (`isTrusted: false`). Most sites
+  accept them. Some reject them: file pickers, some canvas apps, and anti-bot checks.
+- **Top frame only.** Content inside `<iframe>`s isn't read or controlled yet.
+- **Visible area only.** Screenshots cover what's on screen. Scroll to see more.
+- Firefox doesn't let extensions script internal pages (`about:`, `addons.mozilla.org`).
+
+## Development
+
+```sh
+npm test            # server unit tests: auth, origin checks, routing, MCP schemas
+npm run test:e2e    # full stack in headless Firefox (set HEADFUL=1 to watch)
+npm run lint        # Mozilla's add-on linter
+npm run dev         # launch Firefox with the extension, auto-reloading on changes
+```
+
+The end-to-end test starts the real MCP server over stdio and loads the extension into
+headless Firefox with a throwaway profile. It then drives a fixture page through every
+tool. For tests, a git-ignored `extension/config.json` can preset the token, port and
+allowed sites.
+
+```
+extension/
+  background/   connection, command handlers, site permissions
+  content/      page agent and console capture
+  popup/        toolbar settings
+  confirm/      site-permission prompt
+server/
+  src/          bridge (WebSocket + auth), MCP tool definitions, entry point
+  test/         unit tests
+e2e/            headless-Firefox end-to-end test and fixture page
+```
+
+## License
+
+MIT

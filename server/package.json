@@ -1,0 +1,29 @@
+{
+  "name": "firefox-mcp-bridge",
+  "version": "0.1.0",
+  "description": "MCP server that lets Claude Code and other MCP clients control Firefox through a companion extension",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "firefox-mcp-bridge": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "mcp",
+    "firefox",
+    "webextension",
+    "browser-automation"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  }
+}

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Firefox MCP Bridge</title>
+    <link rel="stylesheet" href="shared.css" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Firefox MCP Bridge</h1>
+      <label class="switch" title="Turn the bridge on or off">
+        <input type="checkbox" id="enabled" />
+        <span>Enabled</span>
+      </label>
+    </header>
+
+    <div id="status" class="status"><span class="dot"></span><span id="status-text">…</span></div>
+
+    <h2>Connection</h2>
+    <label for="token">Token</label>
+    <div class="row">
+      <input type="password" id="token" placeholder="Paste from: node server/src/index.js --print-token" autocomplete="off" />
+      <button id="show-token" title="Show or hide">👁</button>
+    </div>
+    <label for="port">Port</label>
+    <div class="row">
+      <input type="number" id="port" min="1024" max="65535" />
+      <button id="save" class="primary">Save</button>
+    </div>
+
+    <h2>Always-allowed sites</h2>
+    <ul id="allowed" class="sites"></ul>
+
+    <h2>This session</h2>
+    <ul id="session" class="sites"></ul>
+
+    <p class="hint">
+      Private windows are off-limits unless you allow this add-on in them (about:addons).
+    </p>
+    <script src="popup.js"></script>
+  </body>
+</html>

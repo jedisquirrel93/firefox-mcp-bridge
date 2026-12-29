@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Allow site access?</title>
+    <link rel="stylesheet" href="../popup/shared.css" />
+  </head>
+  <body class="confirm">
+    <h1>Allow access to this site?</h1>
+    <p>
+      Your MCP client (for example Claude Code) wants to
+      <strong id="action"></strong> on
+    </p>
+    <p class="origin" id="origin"></p>
+    <p class="hint">It will be able to read and interact with pages on this site.</p>
+    <div class="buttons">
+      <button id="deny">Deny</button>
+      <button id="session">Allow this session</button>
+      <button id="always" class="primary">Always allow</button>
+    </div>
+    <script src="confirm.js"></script>
+  </body>
+</html>

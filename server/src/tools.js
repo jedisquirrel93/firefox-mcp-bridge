@@ -1,0 +1,157 @@
+// MCP tool definitions. Each tool forwards to an extension command and
+// turns the reply into MCP content blocks.
+
+import { z } from 'zod';
+
+// Tab actions may wait up to 60 s for the user to answer a site-permission
+// prompt in Firefox, so the default timeout leaves room for that.
+const ACTION_TIMEOUT_MS = 90_000;
+
+const tabId = z.number().int().optional().describe('Tab to act on. Defaults to the active tab in the focused window.');
+const ref = z.string().regex(/^e\d+$/).describe('Element reference from read_page, e.g. "e12".');
+
+/** @type {Array<{name: string, description: string, input: Record<string, z.ZodTypeAny>, timeoutMs?: (args: any) => number}>} */
+export const TOOLS = [
+  {
+    name: 'list_tabs',
+    description: 'List open Firefox tabs with their ids, titles, URLs, and which one is active.',
+    input: {},
+  },
+  {
+    name: 'new_tab',
+    description: 'Open a new tab, optionally at a URL, and make it active.',
+    input: { url: z.string().optional().describe('URL to open. Blank tab if omitted.') },
+  },
+  {
+    name: 'select_tab',
+    description: 'Switch to a tab and focus its window.',
+    input: { tabId: z.number().int() },
+  },
+  {
+    name: 'close_tab',
+    description: 'Close a tab.',
+    input: { tabId: z.number().int() },
+  },
+  {
+    name: 'navigate',
+    description: 'Load a URL in a tab and wait for it to finish loading. Also accepts "back", "forward" or "reload".',
+    input: { url: z.string(), tabId },
+  },
+  {
+    name: 'screenshot',
+    description:
+      'Capture the visible part of a tab as an image. The image is scaled to CSS pixels, so x/y positions in it can be passed straight to click.',
+    input: { tabId },
+  },
+  {
+    name: 'read_page',
+    description:
+      'Read a page. mode "interactive" lists links, buttons and form fields with refs (e.g. [e5]) to use with click/type. mode "text" returns the readable text. mode "both" returns both.',
+    input: {
+      tabId,
+      mode: z.enum(['interactive', 'text', 'both']).default('interactive'),
+      query: z.string().optional().describe('Only list interactive elements whose label contains this text (case-insensitive).'),
+      viewportOnly: z.boolean().default(false).describe('Only list elements currently on screen.'),
+      maxChars: z.number().int().min(500).max(200_000).default(20_000).describe('Truncate text output to this many characters.'),
+    },
+  },
+  {
+    name: 'click',
+    description: 'Click an element by ref (from read_page), or at x/y CSS-pixel coordinates (from screenshot).',
+    input: {
+      tabId,
+      ref: ref.optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+    },
+  },
+  {
+    name: 'type',
+    description: 'Type text into an input, textarea or editable element. Refuses password and payment-card fields.',
+    input: {
+      tabId,
+      ref,
+      text: z.string(),
+      clear: z.boolean().default(true).describe('Replace existing content instead of appending.'),
+      submit: z.boolean().default(false).describe('Submit the form (or press Enter) afterwards.'),
+    },
+  },
+  {
+    name: 'select_option',
+    description: 'Choose an option in a <select> dropdown by its value or visible text.',
+    input: { tabId, ref, option: z.string() },
+  },
+  {
+    name: 'press_key',
+    description:
+      'Send a key to the focused element, e.g. "Enter", "Escape", "Tab", "ArrowDown". Keys are synthetic, so some sites ignore them.',
+    input: { tabId, key: z.string() },
+  },
+  {
+    name: 'scroll',
+    description: 'Scroll the page, or scroll an element into view.',
+    input: {
+      tabId,
+      direction: z.enum(['up', 'down', 'top', 'bottom']).optional(),
+      amount: z.number().optional().describe('Pixels for up/down. Defaults to 80% of the window height.'),
+      ref: ref.optional().describe('Scroll this element into view instead.'),
+    },
+  },
+  {
+    name: 'wait_for',
+    description: 'Wait until some text appears on the page, or for a fixed number of milliseconds.',
+    input: {
+      tabId,
+      text: z.string().optional(),
+      ms: z.number().int().min(0).max(30_000).optional(),
+      timeoutMs: z.number().int().min(100).max(60_000).default(10_000),
+    },
+    timeoutMs: (a) => ACTION_TIMEOUT_MS + (a.timeoutMs ?? 10_000),
+  },
+  {
+    name: 'console_logs',
+    description:
+      'Read console messages (log, warn, error, uncaught errors) from the current page. Capture starts when a page loads while the bridge is connected; reload pages opened earlier.',
+    input: {
+      tabId,
+      level: z.enum(['all', 'error', 'warn', 'info', 'log', 'debug']).default('all'),
+      clear: z.boolean().default(false).describe('Clear the buffer after reading.'),
+    },
+  },
+];
+
+/** Turn an extension result into MCP content. */
+export function toContent(name, result) {
+  if (name === 'screenshot' && result?.dataUrl) {
+    const [, mimeType, data] = /^data:([^;]+);base64,(.*)$/s.exec(result.dataUrl) ?? [];
+    return [
+      { type: 'image', data, mimeType },
+      {
+        type: 'text',
+        text: `Screenshot of tab ${result.tabId} (${result.width}x${result.height} CSS px, scroll y=${result.scrollY}): ${result.title}\n${result.url}`,
+      },
+    ];
+  }
+  if (typeof result === 'string') return [{ type: 'text', text: result }];
+  if (result && typeof result.text === 'string' && Object.keys(result).length === 1) return [{ type: 'text', text: result.text }];
+  return [{ type: 'text', text: JSON.stringify(result, null, 2) }];
+}
+
+/**
+ * Register every tool on an McpServer.
+ * @param {import('@modelcontextprotocol/sdk/server/mcp.js').McpServer} server
+ * @param {import('./bridge.js').Bridge} bridge
+ */
+export function registerTools(server, bridge) {
+  for (const tool of TOOLS) {
+    server.registerTool(tool.name, { description: tool.description, inputSchema: tool.input }, async (args) => {
+      try {
+        const timeout = tool.timeoutMs ? tool.timeoutMs(args) : ACTION_TIMEOUT_MS;
+        const result = await bridge.call(tool.name, args ?? {}, timeout);
+        return { content: toContent(tool.name, result) };
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: `${err.code ? `[${err.code}] ` : ''}${err.message}` }] };
+      }
+    });
+  }
+}
