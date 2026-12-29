@@ -21,7 +21,7 @@ export const TOOLS = [
   },
   {
     name: 'new_tab',
-    description: 'Open a new tab, optionally at a URL, and make it active.',
+    description: 'Open a new tab, optionally at a URL, and make it active. "loaded" is false if the page failed to load.',
     input: { url: z.string().optional().describe('URL to open. Blank tab if omitted.') },
   },
   {
@@ -36,7 +36,7 @@ export const TOOLS = [
   },
   {
     name: 'navigate',
-    description: 'Load a URL in a tab and wait for it to finish loading. Also accepts "back", "forward" or "reload".',
+    description: 'Load a URL in a tab and wait for it to finish loading. Also accepts "back", "forward" or "reload". "loaded" is false if the page failed to load.',
     input: { url: z.string(), tabId },
   },
   {
@@ -86,12 +86,12 @@ export const TOOLS = [
   {
     name: 'press_key',
     description:
-      'Send a key to the focused element, e.g. "Enter", "Escape", "Tab", "ArrowDown". Keys are synthetic, so some sites ignore them.',
+      'Send a key to the focused element, e.g. "Enter", "Escape", "Tab", "ArrowDown", "Space", or with modifiers "Control+k", "Shift+Tab". Keys are synthetic, so some sites ignore them, and Firefox\'s own shortcuts don\'t run. To enter text, use type.',
     input: { tabId, key: z.string() },
   },
   {
     name: 'scroll',
-    description: 'Scroll the page, or scroll an element into view.',
+    description: 'Scroll the page (or its main scrolling panel, if the page itself doesn\'t scroll), or scroll an element into view.',
     input: {
       tabId,
       direction: z.enum(['up', 'down', 'top', 'bottom']).optional(),

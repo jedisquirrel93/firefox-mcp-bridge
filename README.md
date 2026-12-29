@@ -182,6 +182,8 @@ Found a problem? Please report it privately through the repository's **Security*
 - **Synthetic input.** Firefox extensions have no equivalent of Chrome's `debugger` API,
   so clicks and keys are dispatched from JavaScript (`isTrusted: false`). Most sites
   accept them. Some reject them: file pickers, some canvas apps, and anti-bot checks.
+- **No dialogs.** `alert()` and similar boxes have to be answered by you. The client is told
+  when a click seems to have opened one.
 - **Top frame only.** Content inside `<iframe>`s isn't read or controlled yet.
 - **Visible area only.** Screenshots cover what's on screen. Scroll to see more.
 - Firefox doesn't let extensions script internal pages (`about:`, `addons.mozilla.org`).
@@ -197,10 +199,11 @@ npm run dev         # launch Firefox with the extension, auto-reloading on chang
 
 The end-to-end test starts the real MCP server over stdio and loads the extension into
 headless Firefox with a throwaway profile. It then drives a fixture page through every
-tool. A second run (`e2e/permissions.js`) answers the permission prompts from a script to
-test denials, slow approvals and tabs that change site mid-prompt. A third
-(`e2e/security.js`) plays the attacker: a fake server, hostile pages and a manipulated client.
-A fourth (`e2e/sessions.js`) shares one Firefox between six servers. For tests, a git-ignored `extension/config.json` can preset the token, port and
+tool. `e2e/pages.js` covers awkward cases such as web components, disabled fields, dialogs
+and failed loads. Another run (`e2e/permissions.js`) answers the permission prompts from a script to
+test denials, slow approvals and tabs that change site mid-prompt. Next,
+`e2e/security.js` plays the attacker: a fake server, hostile pages and a manipulated client.
+Finally, `e2e/sessions.js` shares one Firefox between six servers. For tests, a git-ignored `extension/config.json` can preset the token, port and
 allowed sites.
 
 ```
