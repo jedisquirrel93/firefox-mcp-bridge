@@ -8,6 +8,8 @@ read console logs. Every site needs your permission first.
 It works with your existing Firefox: no Chromium, no Google services, and nothing runs in
 your pages unless the bridge is connected.
 
+![Demo: Claude Code asks for permission, then searches Wikipedia in Firefox and reports a fun fact](docs/demo.gif)
+
 ```
 ┌─────────────┐  stdio (MCP)  ┌──────────────┐  WebSocket on 127.0.0.1  ┌───────────────────┐
 │ Claude Code │ ────────────▶ │  MCP server  │ ◀──────────────────────▶ │ Firefox extension │──▶ tabs
