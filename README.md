@@ -1,4 +1,4 @@
-# Firefox MCP Bridge
+# MCP Bridge for Firefox
 
 Let an AI assistant such as [Claude Code](https://claude.com/claude-code), or any other
 [Model Context Protocol](https://modelcontextprotocol.io) client, read and control your
@@ -65,17 +65,25 @@ claude mcp add firefox -- node "$PWD/server/src/index.js"
 
 **2. Install the extension**
 
+Download [`mcp-bridge-for-firefox.xpi`](https://github.com/jedisquirrel93/firefox-mcp-bridge/releases/latest/download/mcp-bridge-for-firefox.xpi)
+from the latest release. It's signed by Mozilla, so it stays installed. In Firefox, press
+**Ctrl+O** (**Cmd+O** on macOS), choose the file, and click **Add**.
+
+<details>
+<summary>Running from source, or signing your own build</summary>
+
 - *For development:* open `about:debugging#/runtime/this-firefox` → **Load Temporary
   Add-on** → choose `extension/manifest.json`. Firefox removes it again on restart.
-- *To keep it installed:* regular Firefox only installs Mozilla-signed add-ons. Signing a
-  private ("unlisted") add-on is free and automatic. Create API keys at
-  <https://addons.mozilla.org/developers/addon/api/key/>, then:
+- *To sign a modified version:* change the add-on `id` in `extension/manifest.json` to your
+  own, create API keys at <https://addons.mozilla.org/developers/addon/api/key/>, then:
 
   ```sh
   WEB_EXT_API_KEY=... WEB_EXT_API_SECRET=... npm run sign
   ```
 
-  Open the `.xpi` that appears in `dist/` with Firefox to install it.
+  The signed `.xpi` appears in `dist/`.
+
+</details>
 
 **3. Connect them**
 

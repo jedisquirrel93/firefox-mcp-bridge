@@ -38,7 +38,7 @@ function renderBadge() {
   const { text, color } = BADGES[key] ?? BADGES.disabled;
   browser.browserAction.setBadgeText({ text });
   browser.browserAction.setBadgeBackgroundColor({ color });
-  browser.browserAction.setTitle({ title: `Firefox MCP Bridge: ${status.state}${status.detail ? ` (${status.detail})` : ''}` });
+  browser.browserAction.setTitle({ title: `MCP Bridge for Firefox: ${status.state}${status.detail ? ` (${status.detail})` : ''}` });
 }
 
 // ------------------------------------------------------- console capture
