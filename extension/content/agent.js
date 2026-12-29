@@ -77,10 +77,20 @@
     return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
   }
 
+  // "Show password" buttons turn password fields into text fields, so
+  // remember every field that has been a password.
+  const passwords = new WeakSet();
+  const SENSITIVE_AUTOCOMPLETE = /\b(cc-(number|csc|exp)|one-time-code|(current|new)-password)/;
+  const SENSITIVE_NAME =
+    /pass(word|code|phrase|wd)|\bpwd\b|\bpin\b|cvv|cvc|\bcsc\b|security.?code|card.?(num|no\b)|\bssn\b|social.?security|\botp\b|one.?time.?(code|pass)|\b2fa\b|api.?key|secret|(seed|recovery).?(phrase|code)/i;
+
   function isSensitive(el) {
-    const type = (el.getAttribute('type') || '').toLowerCase();
-    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-    return type === 'password' || /\bcc-(number|csc|exp)/.test(ac) || ac.includes('one-time-code');
+    if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) return false;
+    if (el.type === 'password') passwords.add(el);
+    if (passwords.has(el)) return true;
+    if (['checkbox', 'radio', 'button', 'submit', 'reset', 'search'].includes(el.type)) return false;
+    if (SENSITIVE_AUTOCOMPLETE.test((el.getAttribute('autocomplete') || '').toLowerCase())) return true;
+    return [el.name, el.id, labelOf(el), el.getAttribute('placeholder')].some((s) => SENSITIVE_NAME.test(s || ''));
   }
 
   function labelOf(el) {
@@ -129,6 +139,14 @@
     }
   }
 
+  function refuseIfSensitive(el) {
+    if (!isSensitive(el)) return;
+    throw new AgentError(
+      'Refusing to fill in what looks like a password, payment-card, one-time-code or other secret field. Please do that yourself.',
+      'SENSITIVE_FIELD',
+    );
+  }
+
   function describe(el) {
     const parts = [`[${refFor(el)}]`, roleOf(el)];
     const label = labelOf(el);
@@ -143,7 +161,8 @@
       else if (el.value) parts.push(`value=${JSON.stringify(clean(el.value, 60))}`);
     }
     if (el.tagName === 'SELECT') {
-      const opts = [...el.options].slice(0, 25).map((o) => (o.selected ? `*${clean(o.text, 40)}` : clean(o.text, 40)));
+      const hide = isSensitive(el);
+      const opts = [...el.options].slice(0, 25).map((o) => (o.selected && !hide ? `*${clean(o.text, 40)}` : clean(o.text, 40)));
       parts.push(`options=[${opts.join(' | ')}${el.options.length > 25 ? ' | …' : ''}]`);
     }
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') parts.push('(disabled)');
@@ -188,6 +207,7 @@
     },
 
     readPage({ mode = 'interactive', query, viewportOnly = false, maxChars = 20000 }) {
+      for (const el of document.querySelectorAll('input[type=password]')) passwords.add(el);
       const sections = [header()];
 
       if (mode === 'interactive' || mode === 'both') {
@@ -237,12 +257,7 @@
 
     type({ ref, text, clear = true, submit = false }) {
       const el = elFor(ref);
-      if (isSensitive(el)) {
-        throw new AgentError(
-          'Refusing to type into a password, payment-card or one-time-code field. Please fill that in yourself.',
-          'SENSITIVE_FIELD',
-        );
-      }
+      refuseIfSensitive(el);
       el.scrollIntoView({ block: 'center', behavior: 'instant' });
       el.focus();
 
@@ -287,6 +302,7 @@
     selectOption({ ref, option }) {
       const el = elFor(ref);
       if (el.tagName !== 'SELECT') throw new AgentError(`${describe(el)} isn't a dropdown.`, 'NOT_SELECT');
+      refuseIfSensitive(el);
       const want = option.trim().toLowerCase();
       const match =
         [...el.options].find((o) => o.value === option) ||

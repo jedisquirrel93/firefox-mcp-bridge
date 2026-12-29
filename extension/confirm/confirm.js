@@ -1,6 +1,8 @@
 const params = new URLSearchParams(location.search);
 const id = params.get('id');
 document.getElementById('origin').textContent = params.get('origin');
+// Keep the end of a very long name in view: that's the part that says who owns it.
+if (params.get('origin').length > 80) document.getElementById('origin').classList.add('long');
 document.getElementById('action').textContent = params.get('action');
 
 // The tab list isn't a site, so word that prompt differently.
@@ -18,6 +20,21 @@ for (const decision of ['deny', 'session', 'always']) {
     window.close();
   });
 }
+
+// The prompt can appear just as the user is clicking something else, so the
+// buttons that grant access only start working after a moment.
+const GUARD_MS = 1000;
+const grants = ['session', 'always'].map((d) => document.getElementById(d));
+let guard;
+function guardGrants() {
+  clearTimeout(guard);
+  for (const b of grants) b.disabled = true;
+  guard = setTimeout(() => {
+    for (const b of grants) b.disabled = false;
+  }, GUARD_MS);
+}
+guardGrants();
+window.addEventListener('focus', guardGrants);
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') document.getElementById('deny').click();

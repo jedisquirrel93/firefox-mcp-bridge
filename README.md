@@ -105,24 +105,46 @@ you visit, may try to hijack it.
 - **Local only.** The WebSocket listens on `127.0.0.1`, never on the network.
 - **Web pages can't connect.** Browsers attach the page's real `Origin` to WebSocket
   handshakes, so the server rejects anything that isn't a `moz-extension://` origin.
-- **Shared secret.** The extension must send a 256-bit token as its first message within
-  5 seconds. The server compares it in constant time. The token lives in
-  `~/.config/firefox-mcp-bridge/token` with mode `0600`.
+- **Both sides prove who they are.** The extension and server share a 256-bit token, kept
+  in `~/.config/firefox-mcp-bridge/token` with mode `0600`. Each proves it knows the token
+  with an HMAC over fresh random values, and the token itself is never sent. A program that
+  grabs the port first learns nothing and can't issue commands.
 - **Per-site consent.** The first time the client touches a site, Firefox shows a prompt:
   *Deny*, *Allow this session* or *Always allow*. Focus starts on *Deny*, and closing the
   window or waiting 60 seconds also counts as deny. Decisions can be revoked from the
-  toolbar popup.
+  toolbar popup. Only one prompt opens at a time, its wording can't be influenced by the
+  client, and the buttons that grant access ignore clicks for the first second.
 - **Consent can't drift to another site.** A tab may navigate while a prompt is open, so
   the page's origin is checked again inside the page, in the same script as the action.
 - **Your tab list is private too.** Listing, switching and closing tabs is a separate
-  permission, because titles and addresses reveal what you have open.
-- **Sensitive fields are off-limits.** `type` refuses password, payment-card and
-  one-time-code fields, and `read_page` hides their values.
+  permission, because titles and addresses reveal what you have open. If a link or redirect
+  leads to a site you haven't allowed, the client is told only which site it is.
+- **Sensitive fields are off-limits.** `type` refuses fields that look like passwords,
+  payment cards, one-time codes or other secrets, and `read_page` hides their values, even
+  after a "show password" button reveals them.
+- **Page text is marked as untrusted.** It reaches the client inside a randomly named fence
+  with a warning not to follow instructions in it.
+- **Web pages only.** Local files, Firefox's own pages and the start page can't be read or
+  captured.
+- **The off switch is immediate.** Switching the bridge off, or losing the connection,
+  cancels anything still waiting on a prompt.
 - **Nothing runs when it's off.** Console capture is registered only while connected,
   and the page agent is injected only when a command needs it. Private windows are
   excluded unless you allow the add-on in them.
 - **Visible state.** The toolbar badge shows connected (green), busy (orange) or a
   problem (red).
+
+### What it doesn't protect against
+
+- **Prompt injection, fully.** A page you allow can still try to talk the AI into something.
+  The fence helps, but the AI can act on any site you've allowed, signed in as you. Prefer
+  *Allow this session*, and be wary of *Always allow* for email, banking or admin sites.
+- **Screenshots.** They show whatever is on screen, including secrets a page displays.
+- **Unusual secret fields.** Detection goes by type, name and label, so an oddly named field
+  can be missed.
+- **Malware running as you.** It can read the token file, or your Firefox profile directly.
+
+Found a problem? Please report it privately through the repository's **Security** tab.
 
 ## Design notes
 
@@ -165,7 +187,8 @@ npm run dev         # launch Firefox with the extension, auto-reloading on chang
 The end-to-end test starts the real MCP server over stdio and loads the extension into
 headless Firefox with a throwaway profile. It then drives a fixture page through every
 tool. A second run (`e2e/permissions.js`) answers the permission prompts from a script to
-test denials, slow approvals and tabs that change site mid-prompt. For tests, a git-ignored `extension/config.json` can preset the token, port and
+test denials, slow approvals and tabs that change site mid-prompt. A third
+(`e2e/security.js`) plays the attacker: a fake server, hostile pages and a manipulated client. For tests, a git-ignored `extension/config.json` can preset the token, port and
 allowed sites.
 
 ```
@@ -177,7 +200,7 @@ extension/
 server/
   src/          bridge (WebSocket + auth), MCP tool definitions, entry point
   test/         unit tests
-e2e/            headless-Firefox end-to-end tests and fixture page
+e2e/            headless-Firefox end-to-end and attack tests, and fixture page
 ```
 
 ## License

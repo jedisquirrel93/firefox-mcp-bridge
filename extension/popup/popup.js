@@ -3,7 +3,8 @@ const $ = (id) => document.getElementById(id);
 const STATUS_TEXT = {
   connected: 'Connected to the MCP server',
   connecting: 'Waiting for the MCP server…',
-  'bad-token': 'Token rejected. Check that it matches the server.',
+  'bad-token': 'Rejected. Check the token, and update the server if it is older.',
+  'untrusted-server': "Not connected: the program on this port doesn't know the token",
   'needs-token': 'Paste the token from the MCP server below',
   disabled: 'Bridge is off',
   starting: 'Starting…',

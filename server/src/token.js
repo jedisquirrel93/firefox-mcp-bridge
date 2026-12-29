@@ -2,7 +2,7 @@
 // Stored at $XDG_CONFIG_HOME/firefox-mcp-bridge/token (mode 0600).
 
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -20,7 +20,11 @@ export function loadOrCreateToken() {
   const path = tokenPath();
   try {
     const existing = readFileSync(path, 'utf8').trim();
-    if (existing.length >= 32) return existing;
+    if (existing.length >= 32) {
+      // Close the file to other users if something loosened it.
+      if (process.platform !== 'win32' && statSync(path).mode & 0o077) chmodSync(path, 0o600);
+      return existing;
+    }
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
   }

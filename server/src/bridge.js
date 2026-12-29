@@ -5,18 +5,23 @@
 //   * Rejects any handshake whose Origin isn't a moz-extension:// URL. This
 //     stops web pages from connecting: a browser always sends the page's
 //     real origin on WebSocket handshakes and scripts cannot forge it.
-//   * The client must send a shared secret token as its first message
-//     within HELLO_TIMEOUT_MS. The token is compared in constant time.
+//   * Both sides prove they know a shared token within HELLO_TIMEOUT_MS,
+//     without ever sending it (see proofFor). Programs other than browsers
+//     can fake an Origin, and could also grab the port before this server
+//     does, so neither side trusts the other until this is done.
+//   * Few unauthenticated connections are allowed, and only tiny messages.
 //   * Only one authenticated extension is connected at a time. A newer
 //     authenticated connection replaces the older one.
 
 import { EventEmitter } from 'node:events';
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 const HELLO_TIMEOUT_MS = 5000;
 const DEFAULT_CALL_TIMEOUT_MS = 30000;
+const MAX_UNAUTHENTICATED = 8;
+const MAX_HANDSHAKE_BYTES = 1024;
 const MAX_PAYLOAD_BYTES = 32 * 1024 * 1024; // screenshots can be large
 
 export class BridgeError extends Error {
@@ -26,12 +31,18 @@ export class BridgeError extends Error {
   }
 }
 
-function tokensMatch(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
+/**
+ * Proof of knowing the token. `side` stops one side's proof being replayed as
+ * the other's; `port` stops an impostor relaying to the real server on
+ * another port. extension/background/auth.js has the matching code.
+ * @param {{ token: string, side: 'server' | 'client', port: number, clientNonce: string, serverNonce: string }} p
+ */
+export function proofFor({ token, side, port, clientNonce, serverNonce }) {
+  return createHmac('sha256', token).update(['fmb2', side, port, clientNonce, serverNonce].join('|')).digest('hex');
 }
+
+const isHex64 = (s) => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
+const proofsMatch = (a, b) => isHex64(a) && isHex64(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
 export function isAllowedOrigin(origin) {
   return typeof origin === 'string' && /^moz-extension:\/\/[0-9a-f-]+$/i.test(origin);
@@ -53,6 +64,7 @@ export class Bridge extends EventEmitter {
     this.pending = new Map(); // id -> { resolve, reject, timer }
     this.nextId = 1;
     this.wss = null;
+    this.unauthenticated = 0;
     this.startError = null;
   }
 
@@ -101,11 +113,31 @@ export class Bridge extends EventEmitter {
 
   #onConnection(ws) {
     let authenticated = false;
+    let clientNonce = null;
+    const serverNonce = randomBytes(32).toString('hex');
+
+    let counted = true;
+    const uncount = () => {
+      if (counted) this.unauthenticated--;
+      counted = false;
+    };
+    ws.on('close', uncount);
+    ws.on('error', (err) => this.log(`Socket error: ${err.message}`));
+    if (++this.unauthenticated > MAX_UNAUTHENTICATED) {
+      ws.terminate();
+      return;
+    }
+    const reject = (code, reason) => {
+      this.log(`Rejected connection: ${reason}`);
+      ws.close(code, reason);
+    };
     const helloTimer = setTimeout(() => {
       if (!authenticated) ws.close(4001, 'Authentication timeout');
     }, HELLO_TIMEOUT_MS);
 
     ws.on('message', (raw) => {
+      if (ws.readyState !== ws.OPEN) return; // already rejected
+      if (!authenticated && raw.length > MAX_HANDSHAKE_BYTES) return reject(4002, 'Handshake message too large');
       let msg;
       try {
         msg = JSON.parse(raw.toString());
@@ -115,16 +147,22 @@ export class Bridge extends EventEmitter {
       }
 
       if (!authenticated) {
-        if (msg?.type !== 'hello' || !tokensMatch(msg.token, this.token)) {
-          this.log('Rejected connection: bad token');
-          ws.close(4003, 'Bad token');
+        const proof = (side) => proofFor({ token: this.token, side, port: this.port, clientNonce, serverNonce });
+        if (clientNonce === null) {
+          if (msg?.type !== 'hello' || msg.protocol !== PROTOCOL_VERSION || !isHex64(msg.nonce)) {
+            return reject(4003, 'Unsupported handshake; update the Firefox extension');
+          }
+          clientNonce = msg.nonce;
+          ws.send(JSON.stringify({ type: 'challenge', nonce: serverNonce, proof: proof('server') }));
           return;
         }
+        if (msg?.type !== 'auth' || !proofsMatch(msg.proof, proof('client'))) return reject(4003, 'Bad token');
         authenticated = true;
+        uncount();
         clearTimeout(helloTimer);
         if (this.client && this.client !== ws) this.client.close(4004, 'Replaced by newer connection');
         this.client = ws;
-        this.clientInfo = { extensionVersion: msg.version ?? 'unknown', userAgent: msg.userAgent ?? '' };
+        this.clientInfo = { extensionVersion: String(msg.version ?? 'unknown').slice(0, 20) };
         ws.send(JSON.stringify({ type: 'welcome', protocol: PROTOCOL_VERSION }));
         this.log(`Extension connected (v${this.clientInfo.extensionVersion})`);
         this.emit('connected', this.clientInfo);
@@ -148,8 +186,6 @@ export class Bridge extends EventEmitter {
         this.emit('disconnected');
       }
     });
-
-    ws.on('error', (err) => this.log(`Socket error: ${err.message}`));
   }
 
   #onResponse(msg) {

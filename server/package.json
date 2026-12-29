@@ -1,6 +1,6 @@
 {
   "name": "firefox-mcp-bridge",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "MCP server that lets Claude Code and other MCP clients control Firefox through a companion extension",
   "type": "module",
   "main": "src/index.js",

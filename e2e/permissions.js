@@ -1,12 +1,8 @@
 // End-to-end test of the permission prompts, plus clicking from a wide
-// window's screenshot. The temporary copy of the extension gets a stand-in
-// for confirm.js that asks this script what to answer, so the real prompt
-// flow in sites.js runs unattended.
+// window's screenshot.
 
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { launch, makeSteps, serve } from './harness.js';
+import { launch, makePrompter, makeSteps, patchFile, serve } from './harness.js';
 
 // A screen wide enough for a window whose screenshots get scaled down (the
 // cap is 1600 px).
@@ -22,17 +18,8 @@ const html = (res, body) => {
 
 const { step, finish } = makeSteps();
 
-/** What to do when a prompt appears. Each test sets this. */
-let onPrompt = async () => 'deny';
-let prompts = [];
-
 async function main() {
-  const prompter = await serve(async (req, res) => {
-    const q = new URL(req.url, 'http://x').searchParams;
-    const prompt = { origin: q.get('origin'), action: q.get('action') };
-    prompts.push(prompt);
-    res.end(await onPrompt(prompt));
-  });
+  const prompter = await makePrompter();
 
   let otherServed = false;
   const other = await serve((req, res) => {
@@ -63,33 +50,19 @@ async function main() {
     alwaysAllowed: [home.origin],
     firefoxArgs: ['--width', '2560', '--height', '1200'],
     async patch(extDir) {
-      await writeFile(
-        join(extDir, 'confirm/confirm.js'),
-        `const p = new URLSearchParams(location.search);
-        fetch('${prompter.origin}/?' + p).then((r) => r.text()).then((decision) =>
-          browser.runtime.sendMessage({ type: 'siteDecision', id: p.get('id'), decision }));`,
-      );
-      const file = join(extDir, 'background/commands.js');
-      const before = await readFile(file, 'utf8');
-      const after = before.replace('NAV_TIMEOUT_MS = 30_000', `NAV_TIMEOUT_MS = ${NAV_TIMEOUT_MS}`);
-      assert.notEqual(after, before, 'NAV_TIMEOUT_MS not found');
-      await writeFile(file, after);
+      await prompter.install(extDir);
+      await patchFile(extDir, 'background/commands.js', 'NAV_TIMEOUT_MS = 30_000', `NAV_TIMEOUT_MS = ${NAV_TIMEOUT_MS}`);
     },
   });
-
-  const prompting = (fn) => {
-    prompts = [];
-    onPrompt = fn;
-  };
 
   try {
     await step('extension connects to the MCP server', waitForConnection);
 
     let tabId;
     await step('an always-allowed site opens without a prompt', async () => {
-      prompting(async () => 'deny');
+      prompter.respond(async () => 'deny');
       ({ data: { id: tabId } } = await call('new_tab', { url: `${home.origin}/` }));
-      assert.equal(prompts.length, 0);
+      assert.equal(prompter.prompts.length, 0);
     });
 
     await step('clicks land correctly from a scaled-down screenshot', async () => {
@@ -107,7 +80,7 @@ async function main() {
       const { text } = await call('read_page', { tabId });
       const ref = text.match(/\[(e\d+)\] link "To shifty"/)[1];
       await call('click', { tabId, ref });
-      prompting(async () => {
+      prompter.respond(async () => {
         otherServed = false;
         releaseRedirect();
         while (!otherServed) await sleep(20);
@@ -115,34 +88,34 @@ async function main() {
         return 'session';
       });
       const result = await call('read_page', { tabId, mode: 'text' }).then((r) => r.text, (e) => e.message);
-      assert.equal(prompts[0]?.origin, shifty.origin);
+      assert.equal(prompter.prompts[0]?.origin, shifty.origin);
       assert.doesNotMatch(result, /OTHER SITE SECRET/);
       assert.match(result, /SITE_CHANGED/);
     });
 
     await step('denying a site blocks it', async () => {
-      prompting(async () => 'deny');
+      prompter.respond(async () => 'deny');
       await assert.rejects(call('screenshot', { tabId }), /DENIED/);
-      assert.equal(prompts[0]?.origin, other.origin);
+      assert.equal(prompter.prompts[0]?.origin, other.origin);
     });
 
     await step('navigate waits for the page even when approval is slow', async () => {
-      prompting(async () => {
+      prompter.respond(async () => {
         await sleep(NAV_TIMEOUT_MS + 500);
         return 'session';
       });
       const { data } = await call('navigate', { tabId, url: `${slow.origin}/` });
-      assert.equal(prompts.length, 1);
+      assert.equal(prompter.prompts.length, 1);
       assert.equal(data.loaded, true);
       assert.equal(data.title, 'Slow page');
     });
 
     await step('tab tools ask once, and denying blocks all of them', async () => {
-      prompting(async () => 'deny');
+      prompter.respond(async () => 'deny');
       await assert.rejects(call('list_tabs'), /DENIED/);
       await assert.rejects(call('select_tab', { tabId }), /DENIED/);
       await assert.rejects(call('close_tab', { tabId }), /DENIED/);
-      assert.deepEqual(prompts.map((p) => p.origin), ['tabs:']);
+      assert.deepEqual(prompter.prompts.map((p) => p.origin), ['tabs:']);
       const { text } = await call('read_page', { tabId, mode: 'text' });
       assert.match(text, /Slow page/, 'the tab should still be open');
     });

@@ -2,7 +2,7 @@ import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import WebSocket from 'ws';
-import { Bridge, isAllowedOrigin } from '../src/bridge.js';
+import { Bridge, isAllowedOrigin, PROTOCOL_VERSION, proofFor } from '../src/bridge.js';
 
 const TOKEN = 'a'.repeat(64);
 const EXT_ORIGIN = 'moz-extension://0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b';
@@ -12,12 +12,25 @@ function connect(port, origin = EXT_ORIGIN) {
 }
 
 async function connectAndAuth(port, token = TOKEN) {
-  const ws = connect(port);
-  await once(ws, 'open');
-  ws.send(JSON.stringify({ type: 'hello', token, version: 'test' }));
+  const { ws, challenge } = await hello(port);
+  ws.send(JSON.stringify({ type: 'auth', proof: clientProof(port, challenge, token), version: 'test' }));
   const [raw] = await once(ws, 'message');
   return { ws, welcome: JSON.parse(raw.toString()) };
 }
+
+const NONCE = 'c'.repeat(64);
+
+/** Connect and get as far as the server's challenge. */
+async function hello(port) {
+  const ws = connect(port);
+  await once(ws, 'open');
+  ws.send(JSON.stringify({ type: 'hello', protocol: PROTOCOL_VERSION, nonce: NONCE }));
+  const [raw] = await once(ws, 'message');
+  return { ws, challenge: JSON.parse(raw.toString()) };
+}
+
+const clientProof = (port, challenge, token = TOKEN) =>
+  proofFor({ token, side: 'client', port, clientNonce: NONCE, serverNonce: challenge.nonce });
 
 /** Make a socket answer every request with the given handler. */
 function serve(ws, handler) {
@@ -61,13 +74,68 @@ describe('Bridge', () => {
     assert.equal(res.statusCode, 403);
   });
 
-  test('closes connections that send the wrong token', async () => {
-    const ws = connect(port);
-    await once(ws, 'open');
-    ws.send(JSON.stringify({ type: 'hello', token: 'b'.repeat(64) }));
+  test('closes connections that prove the wrong token', async () => {
+    const { ws, challenge } = await hello(port);
+    ws.send(JSON.stringify({ type: 'auth', proof: clientProof(port, challenge, 'b'.repeat(64)) }));
     const [code] = await once(ws, 'close');
     assert.equal(code, 4003);
     assert.equal(bridge.connected, false);
+  });
+
+  test('proves it knows the token without sending it', async () => {
+    const { ws, challenge } = await hello(port);
+    assert.equal(challenge.proof, proofFor({ token: TOKEN, side: 'server', port, clientNonce: NONCE, serverNonce: challenge.nonce }));
+    assert.ok(!JSON.stringify(challenge).includes(TOKEN));
+    ws.close();
+  });
+
+  test('rejects reflected, replayed and relayed proofs', async () => {
+    const first = await hello(port);
+    const old = clientProof(port, first.challenge);
+    first.ws.close();
+    const attempts = [
+      (c) => c.proof, // the server's own proof sent back
+      () => old, // a proof from an earlier connection
+      (c) => clientProof(port + 1, c), // made for a server on another port
+      () => undefined,
+      () => ['a'],
+    ];
+    for (const make of attempts) {
+      const { ws, challenge } = await hello(port);
+      assert.notEqual(challenge.nonce, first.challenge.nonce);
+      ws.send(JSON.stringify({ type: 'auth', proof: make(challenge) }));
+      const [code] = await once(ws, 'close');
+      assert.equal(code, 4003);
+    }
+    assert.equal(bridge.connected, false);
+  });
+
+  test('a rejected connection cannot try again', async () => {
+    const { ws, challenge } = await hello(port);
+    ws.send(JSON.stringify({ type: 'auth', proof: 'd'.repeat(64) }));
+    ws.send(JSON.stringify({ type: 'auth', proof: clientProof(port, challenge) }));
+    await once(ws, 'close');
+    assert.equal(bridge.connected, false);
+  });
+
+  test('refuses oversized messages and connection floods before authentication', async () => {
+    const big = connect(port);
+    await once(big, 'open');
+    big.send('x'.repeat(5000));
+    const [code] = await once(big, 'close');
+    assert.equal(code, 4002);
+
+    const flood = Array.from({ length: 20 }, () => connect(port));
+    flood.forEach((ws) => ws.on('error', () => {}));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(flood.filter((ws) => ws.readyState === WebSocket.OPEN).length <= 8);
+    const gone = flood.map((ws) => ws.readyState === WebSocket.CLOSED || once(ws, 'close'));
+    flood.forEach((ws) => ws.terminate());
+    await Promise.all(gone);
+    await new Promise((r) => setTimeout(r, 50));
+    const { ws } = await connectAndAuth(port);
+    assert.ok(bridge.connected, 'the real extension can still connect afterwards');
+    ws.close();
   });
 
   test('closes connections that send a request before authenticating', async () => {

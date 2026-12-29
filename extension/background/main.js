@@ -1,10 +1,13 @@
 // Background entry point: keeps the WebSocket to the local MCP server open,
-// authenticates with the shared token, and dispatches incoming commands.
+// authenticates both sides with the shared token, and dispatches incoming commands.
 
 import { applyBundledConfig, getSettings } from './settings.js';
+import { clientProof, makeNonce, serverProofIsValid } from './auth.js';
 import { dispatch } from './commands.js';
+import { currentSession, endSession } from './session.js';
 import { resolvePrompt, getSessionDecisions, forgetSessionDecision } from './sites.js';
 
+const PROTOCOL_VERSION = 2;
 const MIN_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30_000;
 
@@ -23,6 +26,7 @@ const BADGES = {
   busy: { text: 'ON', color: '#e8710a' },
   connecting: { text: '…', color: '#757575' },
   'bad-token': { text: '!', color: '#c62828' },
+  'untrusted-server': { text: '!', color: '#c62828' },
   'needs-token': { text: '?', color: '#c62828' },
   disabled: { text: '', color: '#757575' },
   starting: { text: '', color: '#757575' },
@@ -68,7 +72,14 @@ function scheduleReconnect() {
   backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
 }
 
+function retrySlowly() {
+  backoff = MAX_BACKOFF_MS;
+  scheduleReconnect();
+}
+
+/** Drop the connection, cancel running commands, and return the new session's id. */
 function disconnect() {
+  const session = endSession();
   clearTimeout(reconnectTimer);
   if (ws) {
     ws.onclose = null;
@@ -76,11 +87,13 @@ function disconnect() {
     ws = null;
   }
   disableConsoleCapture();
+  return session;
 }
 
 async function connect() {
-  disconnect();
+  const session = disconnect();
   const { enabled, token, port } = await getSettings();
+  if (session !== currentSession()) return; // a newer connect() took over
   if (!enabled) return setStatus('disabled');
   if (!token) return setStatus('needs-token', 'paste the token from the MCP server');
 
@@ -88,16 +101,11 @@ async function connect() {
   const socket = new WebSocket(`ws://127.0.0.1:${port}`);
   ws = socket;
 
-  socket.onopen = () => {
-    socket.send(
-      JSON.stringify({
-        type: 'hello',
-        token,
-        version: browser.runtime.getManifest().version,
-        userAgent: navigator.userAgent,
-      }),
-    );
-  };
+  const clientNonce = makeNonce();
+  let serverVerified = false;
+  let ready = false;
+
+  socket.onopen = () => socket.send(JSON.stringify({ type: 'hello', protocol: PROTOCOL_VERSION, nonce: clientNonce }));
 
   socket.onmessage = async (event) => {
     let msg;
@@ -106,22 +114,46 @@ async function connect() {
     } catch {
       return;
     }
+    if (msg?.type === 'challenge' && !serverVerified) {
+      const valid = await serverProofIsValid({ token, port, clientNonce, serverNonce: msg.nonce, proof: msg.proof });
+      if (ws !== socket) return;
+      if (!valid) {
+        // Something else is on this port, or the tokens differ.
+        socket.onclose = null;
+        disconnect();
+        setStatus('untrusted-server', `the program on port ${port} doesn't know the token`);
+        retrySlowly();
+        return;
+      }
+      serverVerified = true;
+      const proof = await clientProof({ token, port, clientNonce, serverNonce: msg.nonce });
+      if (ws === socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'auth', proof, version: browser.runtime.getManifest().version }));
+      }
+      return;
+    }
+    // Ignore everything else until the server has proved it knows the token.
+    if (!serverVerified || ws !== socket) return;
     if (msg.type === 'welcome') {
+      ready = true;
       backoff = MIN_BACKOFF_MS;
       setStatus('connected', `port ${port}`);
       enableConsoleCapture().catch((e) => console.warn('console capture unavailable', e));
       return;
     }
-    if (msg.type === 'request') handleRequest(socket, msg);
+    if (ready && msg.type === 'request') handleRequest(socket, msg);
   };
 
   socket.onclose = (event) => {
     if (ws !== socket) return;
     ws = null;
+    endSession();
     disableConsoleCapture();
     if (event.code === 4003) {
-      // Wrong token: retrying won't help until the user fixes it.
-      setStatus('bad-token', 'token rejected by the MCP server');
+      // Rejected: probably a server too old for this handshake. Anything on
+      // the port could send this code, so don't give up for good.
+      setStatus('bad-token', 'rejected by the MCP server; check the token and that both parts are up to date');
+      retrySlowly();
       return;
     }
     setStatus('connecting', 'MCP server not reachable; retrying');

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "MCP Bridge for Firefox",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Lets a local MCP client (such as Claude Code) read and control Firefox tabs, with per-site permission prompts.",
   "icons": {
     "48": "icons/icon.svg",
@@ -17,6 +17,7 @@
     }
   },
   "permissions": ["tabs", "storage", "<all_urls>"],
+  "content_security_policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' data: ws://127.0.0.1:*; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "background": {
     "page": "background/background.html",
     "persistent": true

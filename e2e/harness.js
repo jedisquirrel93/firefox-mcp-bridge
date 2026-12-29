@@ -1,7 +1,7 @@
 // Shared set-up for the end-to-end tests: a real MCP server, a temporary copy
 // of the extension, and real (headless) Firefox with a throwaway profile.
 
-import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -31,6 +31,45 @@ export async function serve(handler) {
   return { server, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
+/** Replace text in a file of the temporary extension copy. */
+export async function patchFile(extDir, name, from, to) {
+  const file = join(extDir, name);
+  const before = await readFile(file, 'utf8');
+  if (!before.includes(from)) throw new Error(`"${from}" not found in ${name}`);
+  await writeFile(file, before.replace(from, () => to));
+}
+
+/**
+ * Answers permission prompts from the test script. `install` swaps confirm.js
+ * in the temporary extension copy for a stand-in that asks this server what
+ * to answer, so the real prompt flow in sites.js runs unattended.
+ */
+export async function makePrompter() {
+  const self = { prompts: [], answer: async () => 'deny' };
+  const { server, origin } = await serve(async (req, res) => {
+    const q = new URL(req.url, 'http://x').searchParams;
+    const prompt = { origin: q.get('origin'), action: q.get('action') };
+    self.prompts.push(prompt);
+    res.end(await self.answer(prompt));
+  });
+  self.server = server;
+  /** Forget earlier prompts and set how the next ones are answered. */
+  self.respond = (answer) => {
+    self.prompts = [];
+    self.answer = answer;
+  };
+  self.install = async (extDir) => {
+    await patchFile(extDir, 'manifest.json', "connect-src 'self'", `connect-src 'self' ${origin}`);
+    await writeFile(
+      join(extDir, 'confirm/confirm.js'),
+      `const p = new URLSearchParams(location.search);
+      fetch('${origin}/?' + p).then((r) => r.text()).then((decision) =>
+        browser.runtime.sendMessage({ type: 'siteDecision', id: p.get('id'), decision }));`,
+    );
+  };
+  return self;
+}
+
 export function makeSteps() {
   const results = [];
   return {
@@ -54,10 +93,11 @@ export function makeSteps() {
 }
 
 /**
- * @param {{ alwaysAllowed: string[], patch?: (extDir: string) => Promise<void>, firefoxArgs?: string[] }} opts
- *   `patch` may edit the temporary copy of the extension before it loads.
+ * @param {{ alwaysAllowed: string[], patch?: (extDir: string) => Promise<void>, firefoxArgs?: string[], startUrl?: string[], impostor?: (port: number) => Promise<() => Promise<void>> }} opts
+ *   `patch` may edit the temporary copy of the extension before it loads. `impostor` holds the port while Firefox starts;
+ *   the real server starts once the function it returns has finished.
  */
-export async function launch({ alwaysAllowed, patch, firefoxArgs = [] }) {
+export async function launch({ alwaysAllowed, patch, firefoxArgs = [], startUrl = ['about:blank'], impostor }) {
   const token = randomBytes(32).toString('hex');
   const port = await freePort();
 
@@ -75,7 +115,9 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [] }) {
   const serverLog = [];
   transport.stderr?.on('data', (d) => serverLog.push(d.toString()));
   const client = new Client({ name: 'e2e', version: '0.0.0' });
-  await client.connect(transport);
+
+  const releasePort = await impostor?.(port);
+  if (!impostor) await client.connect(transport);
 
   console.log(`Launching ${headless ? 'headless ' : ''}Firefox…`);
   const runner = await webExt.cmd.run(
@@ -85,10 +127,14 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [] }) {
       args: [...(headless ? ['--headless'] : []), ...firefoxArgs],
       noInput: true,
       noReload: true,
-      startUrl: ['about:blank'],
+      startUrl,
     },
     { shouldExitProgram: false },
   );
+  if (impostor) {
+    await releasePort();
+    await client.connect(transport);
+  }
 
   const call = async (name, args = {}) => {
     const res = await client.callTool({ name, arguments: args });
@@ -96,7 +142,7 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [] }) {
     if (res.isError) throw Object.assign(new Error(text), { toolError: true });
     let data;
     try {
-      data = JSON.parse(text);
+      data = JSON.parse(text.match(/<(untrusted-page-\w+)>\n([\s\S]*)\n<\/\1>/)?.[2] ?? text);
     } catch {
       data = text;
     }
@@ -124,5 +170,5 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [] }) {
     if (process.env.DEBUG) console.log(serverLog.join(''));
   };
 
-  return { call, waitForConnection, close };
+  return { call, waitForConnection, close, token };
 }

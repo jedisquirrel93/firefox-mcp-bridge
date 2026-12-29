@@ -1,7 +1,8 @@
 // Command handlers. Each takes the params sent by the MCP server and
 // returns a JSON-serialisable result (or throws).
 
-import { ensureAllowed, ensureTabsAllowed, originOf, PermissionError } from './sites.js';
+import { assertSession, currentSession } from './session.js';
+import { ensureAllowed, ensureTabsAllowed, isBlank, mayDescribe, originOf, PermissionError, restricted } from './sites.js';
 
 const NAV_TIMEOUT_MS = 30_000;
 const MAX_SCREENSHOT_WIDTH = 1600;
@@ -38,15 +39,27 @@ function siteChanged() {
  * was asked about. runAgent checks once more inside the page.
  */
 async function allowedTab(tabId, action) {
+  const session = currentSession();
   const tab = await resolveTab(tabId);
+  if (!originOf(tab.url)) throw restricted(); // includes the start page, which shows history
   await ensureAllowed(tab.url, action);
   const now = await resolveTab(tab.id);
   if (originOf(now.url) !== originOf(tab.url)) throw siteChanged();
-  return now;
+  return { ...now, session };
 }
 
-function summariseTab(t) {
-  return { id: t.id, windowId: t.windowId, active: t.active, title: t.title, url: t.url, status: t.status };
+/**
+ * Title and address of a tab. A link or redirect can lead to a site the user
+ * hasn't allowed, and addresses can hold secrets such as sign-in codes, so in
+ * that case only the site is given.
+ */
+async function titleAndUrl(t) {
+  if (await mayDescribe(t.url)) return { title: t.title, url: t.url };
+  return { title: '(hidden until this site is allowed)', url: originOf(t.url) ?? '(internal page)' };
+}
+
+async function summariseTab(t) {
+  return { id: t.id, windowId: t.windowId, active: t.active, ...(await titleAndUrl(t)), status: t.status };
 }
 
 /**
@@ -58,15 +71,16 @@ function summariseTab(t) {
 async function runAgent(tab, op, args = {}) {
   try {
     await browser.tabs.executeScript(tab.id, { file: '/content/agent.js', runAt: 'document_idle' });
-    const code = `(location.protocol === 'file:' ? 'file://' : location.origin) === ${JSON.stringify(originOf(tab.url))}
+    const code = `location.origin === ${JSON.stringify(originOf(tab.url))}
       ? window.__fmbAgent.run(${JSON.stringify(op)}, ${JSON.stringify(args)})
       : { __siteChanged: true }`;
+    assertSession(tab.session);
     const [result] = await browser.tabs.executeScript(tab.id, { code });
     if (result && result.__siteChanged) throw siteChanged();
     if (result && result.__error) throw new CommandError(result.__error, result.code || 'PAGE_ERROR');
     return result;
   } catch (err) {
-    if (err instanceof CommandError) throw err;
+    if (err instanceof CommandError || err.code === 'CANCELLED') throw err;
     throw new CommandError(`Couldn't run in the page: ${err.message}`, 'INJECTION_FAILED');
   }
 }
@@ -95,7 +109,7 @@ async function settleAfterAction(tabId, urlBefore) {
   const tab = await browser.tabs.get(tabId);
   if (tab.status === 'loading') await waitForLoad(tabId, 10_000);
   const after = await browser.tabs.get(tabId);
-  return { navigated: after.url !== urlBefore, url: after.url, title: after.title };
+  return { navigated: after.url !== urlBefore, ...(await titleAndUrl(after)) };
 }
 
 async function blobToDataUrl(blob) {
@@ -118,11 +132,11 @@ export const commands = {
   async list_tabs() {
     await ensureTabsAllowed();
     const tabs = await browser.tabs.query({});
-    return { tabs: tabs.map(summariseTab) };
+    return { tabs: await Promise.all(tabs.map(summariseTab)) };
   },
 
   async new_tab({ url }) {
-    if (url) await ensureAllowed(url, `open ${url}`);
+    if (url) await ensureAllowed(url, 'open a page');
     const tab = await browser.tabs.create({ url: url || 'about:blank', active: true });
     if (url) await waitForLoad(tab.id);
     return summariseTab(await browser.tabs.get(tab.id));
@@ -149,20 +163,20 @@ export const commands = {
     // prompt doesn't count against the page load.
     let loaded;
     if (url === 'back' || url === 'forward' || url === 'reload') {
-      await allowedTab(tab.id, `${url} on this page`);
+      if (!isBlank(tab.url)) await allowedTab(tab.id, url === 'reload' ? 'reload a page' : 'move through the history of a tab');
       loaded = waitForLoad(tab.id);
       if (url === 'back') await browser.tabs.goBack(tab.id);
       else if (url === 'forward') await browser.tabs.goForward(tab.id);
       else await browser.tabs.reload(tab.id);
     } else {
       if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
-      await ensureAllowed(url, `open ${url}`);
+      await ensureAllowed(url, 'open a page');
       loaded = waitForLoad(tab.id);
       await browser.tabs.update(tab.id, { url });
     }
     const finished = await loaded;
     const after = await browser.tabs.get(tab.id);
-    return { ...summariseTab(after), loaded: finished };
+    return { ...(await summariseTab(after)), loaded: finished };
   },
 
   async screenshot({ tabId }) {
@@ -177,9 +191,10 @@ export const commands = {
     try {
       info = await runAgent(tab, 'pageInfo');
     } catch (err) {
-      if (err.code === 'SITE_CHANGED') throw err;
+      if (err.code === 'SITE_CHANGED' || err.code === 'CANCELLED') throw err;
       /* some pages can't be scripted; send the raw capture */
     }
+    assertSession(tab.session);
     const raw = await browser.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
     // The capture is of whatever is showing, so check that's still this site.
     const now = await resolveTab(tab.id);
@@ -207,13 +222,13 @@ export const commands = {
   },
 
   async read_page({ tabId, ...args }) {
-    const tab = await allowedTab(tabId, 'read this page');
+    const tab = await allowedTab(tabId, 'read a page');
     return { text: await runAgent(tab, 'readPage', args) };
   },
 
   async click({ tabId, ref, x, y }) {
     if (!ref && (x == null || y == null)) throw new CommandError('Give either ref or both x and y.', 'BAD_ARGS');
-    const tab = await allowedTab(tabId, 'click on this page');
+    const tab = await allowedTab(tabId, 'click on a page');
     if (!ref) {
       const scale = screenshotScale.get(tab.id) ?? 1;
       x *= scale;
@@ -224,24 +239,24 @@ export const commands = {
   },
 
   async type({ tabId, ...args }) {
-    const tab = await allowedTab(tabId, 'type on this page');
+    const tab = await allowedTab(tabId, 'type on a page');
     const typed = await runAgent(tab, 'type', args);
     return { typed, ...(args.submit ? await settleAfterAction(tab.id, tab.url) : {}) };
   },
 
   async select_option({ tabId, ...args }) {
-    const tab = await allowedTab(tabId, 'choose options on this page');
+    const tab = await allowedTab(tabId, 'choose options on a page');
     return { selected: await runAgent(tab, 'selectOption', args) };
   },
 
   async press_key({ tabId, key }) {
-    const tab = await allowedTab(tabId, 'press keys on this page');
+    const tab = await allowedTab(tabId, 'press keys on a page');
     const pressed = await runAgent(tab, 'pressKey', { key });
     return { pressed, ...(await settleAfterAction(tab.id, tab.url)) };
   },
 
   async scroll({ tabId, ...args }) {
-    const tab = await allowedTab(tabId, 'scroll this page');
+    const tab = await allowedTab(tabId, 'scroll a page');
     return await runAgent(tab, 'scroll', args);
   },
 
@@ -251,7 +266,7 @@ export const commands = {
       return { waited: ms };
     }
     if (!text) throw new CommandError('Give text to wait for, or ms.', 'BAD_ARGS');
-    let tab = await allowedTab(tabId, 'read this page');
+    let tab = await allowedTab(tabId, 'read a page');
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       try {
@@ -259,7 +274,8 @@ export const commands = {
       } catch (err) {
         // The page may be mid-navigation, so keep polling. If it landed on
         // another site, that site needs permission too.
-        if (err.code === 'SITE_CHANGED') tab = await allowedTab(tab.id, 'read this page');
+        if (err.code === 'CANCELLED') throw err;
+        if (err.code === 'SITE_CHANGED') tab = await allowedTab(tab.id, 'read a page');
       }
       await sleep(250);
     }

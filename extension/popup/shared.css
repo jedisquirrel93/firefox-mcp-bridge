@@ -73,6 +73,15 @@ input[type='number'] {
   word-break: break-all;
 }
 
+.confirm .origin.long {
+  font-size: 11px;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .confirm .buttons {
   display: flex;
   gap: 8px;

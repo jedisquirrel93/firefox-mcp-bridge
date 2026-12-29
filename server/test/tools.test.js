@@ -38,7 +38,7 @@ test('arguments are validated and defaults applied before reaching the extension
   const bridge = fakeBridge(() => ({ text: 'page text' }));
   const client = await connectClient(bridge);
   const res = await client.callTool({ name: 'read_page', arguments: {} });
-  assert.equal(res.content[0].text, 'page text');
+  assert.match(res.content[0].text, /<(untrusted-page-[0-9a-f]{24})>\npage text\n<\/\1>$/);
   assert.deepEqual(bridge.calls[0], {
     method: 'read_page',
     params: { mode: 'interactive', viewportOnly: false, maxChars: 20000 },
