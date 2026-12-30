@@ -6,6 +6,7 @@ import { clientProof, makeNonce, serverProofIsValid } from './auth.js';
 import { dispatch } from './commands.js';
 import { currentSession, endSession } from './session.js';
 import { resolvePrompt, getSessionDecisions, forgetSessionDecision } from './sites.js';
+import { onWindowsChange, setWindow, startWindows, windowIds, windowIsOn } from './windows.js';
 
 const PROTOCOL_VERSION = 2;
 const MIN_BACKOFF_MS = 1000;
@@ -42,7 +43,18 @@ function renderBadge() {
   browser.browserAction.setBadgeText({ text });
   browser.browserAction.setBadgeBackgroundColor({ color });
   browser.browserAction.setTitle({ title: `MCP Bridge for Firefox: ${status.state}${status.detail ? ` (${status.detail})` : ''}` });
+  // Windows that are switched off say so while the bridge is connected.
+  // null goes back to the badge above.
+  for (const windowId of windowIds()) {
+    const off = status.state === 'connected' && !windowIsOn(windowId);
+    const ignoreClosed = () => {};
+    browser.browserAction.setBadgeText({ windowId, text: off ? 'OFF' : null }).catch(ignoreClosed);
+    browser.browserAction.setBadgeBackgroundColor({ windowId, color: off ? BADGES.disabled.color : null }).catch(ignoreClosed);
+    browser.browserAction.setTitle({ windowId, title: off ? 'MCP Bridge for Firefox: off in this window' : null }).catch(ignoreClosed);
+  }
 }
+
+onWindowsChange(renderBadge);
 
 // ------------------------------------------------------- console capture
 // Only hook page consoles while connected, so nothing runs in pages when
@@ -194,7 +206,10 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (sender.id !== browser.runtime.id || !sender.url?.startsWith(browser.runtime.getURL(''))) return;
   switch (msg?.type) {
     case 'getStatus':
-      return Promise.resolve({ ...status, session: getSessionDecisions() });
+      return Promise.resolve({ ...status, session: getSessionDecisions(), windowOn: windowIsOn(msg.windowId) });
+    case 'setWindow':
+      setWindow(msg.windowId, msg.on);
+      return Promise.resolve(true);
     case 'reconnect':
       backoff = MIN_BACKOFF_MS;
       connect();
@@ -219,4 +234,5 @@ browser.storage.onChanged.addListener((changes, area) => {
 // ------------------------------------------------------------------- start
 
 await applyBundledConfig();
+await startWindows();
 connect();

@@ -4,6 +4,7 @@ export const DEFAULTS = Object.freeze({
   enabled: true,
   token: '',
   port: 8765,
+  newWindowsOff: false, // whether windows start with the bridge switched off
   alwaysAllowed: [], // origins, e.g. "https://example.com"
 });
 

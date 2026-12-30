@@ -113,6 +113,11 @@ connection, once any action in progress has finished. They share your permission
 site you allow is allowed for all of them, and *Allow this session* lasts until Firefox
 closes.
 
+**Keeping a window to yourself:** open the toolbar menu in that window and untick *Allow in
+this window*. Its badge changes to **OFF**, and the client can't see or use its tabs. To work
+the other way round, tick *New windows start switched off* and allow only the windows you
+choose. Choices for individual windows last until Firefox restarts or the extension updates.
+
 To replace the token, delete `~/.config/firefox-mcp-bridge/token`, print the new one and
 save it in the extension. The old token stops working at the next request, with no restart
 needed.
@@ -141,6 +146,10 @@ you visit, may try to hijack it.
 - **Your tab list is private too.** Listing, switching and closing tabs is a separate
   permission, because titles and addresses reveal what you have open. If a link or redirect
   leads to a site you haven't allowed, the client is told only which site it is.
+- **Windows can be switched off.** Tabs in a window that's off are left out of the tab list,
+  and every tool refuses them, even on sites you always allow. The check goes by the window a
+  tab is in now, and is repeated just before each action. A tab dragged out into its own
+  window stays off.
 - **Sensitive fields are off-limits.** `type` refuses fields that look like passwords,
   payment cards, one-time codes or other secrets, and `read_page` hides their values, even
   after a "show password" button reveals them.
@@ -161,6 +170,8 @@ you visit, may try to hijack it.
 - **Prompt injection, fully.** A page you allow can still try to talk the AI into something.
   The fence helps, but the AI can act on any site you've allowed, signed in as you. Prefer
   *Allow this session*, and be wary of *Always allow* for email, banking or admin sites.
+- **Windows after a restart.** Firefox gives windows new ids when it restarts, so windows
+  you switched off come back on, unless *New windows start switched off* is ticked.
 - **Screenshots.** They show whatever is on screen, including secrets a page displays.
 - **Unusual secret fields.** Detection goes by type, name and label, so an oddly named field
   can be missed.
@@ -216,7 +227,8 @@ tool. `e2e/pages.js` covers awkward cases such as web components, disabled field
 and failed loads. Another run (`e2e/permissions.js`) answers the permission prompts from a script to
 test denials, slow approvals and tabs that change site mid-prompt. Next,
 `e2e/security.js` plays the attacker: a fake server, hostile pages and a manipulated client.
-Finally, `e2e/sessions.js` shares one Firefox between six servers. For tests, a git-ignored `extension/config.json` can preset the token, port and
+`e2e/sessions.js` shares one Firefox between six servers. Finally, `e2e/windows.js` switches
+windows off through the real toolbar menu and checks that every tool respects it. For tests, a git-ignored `extension/config.json` can preset the token, port and
 allowed sites.
 
 ```

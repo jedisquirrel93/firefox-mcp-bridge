@@ -116,17 +116,17 @@ function makeServer(env) {
 }
 
 /**
- * @param {{ alwaysAllowed: string[], patch?: (extDir: string) => Promise<void>, firefoxArgs?: string[], startUrl?: string[], impostor?: (port: number) => Promise<() => Promise<void>> }} opts
+ * @param {{ alwaysAllowed: string[], patch?: (extDir: string) => Promise<void>, settings?: object, firefoxArgs?: string[], startUrl?: string[], impostor?: (port: number) => Promise<() => Promise<void>> }} opts
  *   `patch` may edit the temporary copy of the extension before it loads. `impostor` holds the port while Firefox starts;
  *   the real server starts once the function it returns has finished.
  */
-export async function launch({ alwaysAllowed, patch, firefoxArgs = [], startUrl = ['about:blank'], impostor }) {
+export async function launch({ alwaysAllowed, patch, settings = {}, firefoxArgs = [], startUrl = ['about:blank'], impostor }) {
   const token = randomBytes(32).toString('hex');
   const port = await freePort();
 
   const extDir = await mkdtemp(join(tmpdir(), 'fmb-ext-'));
   await cp(join(root, 'extension'), extDir, { recursive: true });
-  await writeFile(join(extDir, 'config.json'), JSON.stringify({ token, port, enabled: true, alwaysAllowed }));
+  await writeFile(join(extDir, 'config.json'), JSON.stringify({ token, port, enabled: true, alwaysAllowed, ...settings }));
   await patch?.(extDir);
 
   const main = makeServer({ ...process.env, FMB_TOKEN: token, FMB_PORT: String(port) });
@@ -155,7 +155,7 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [], startUrl 
   const { call, log: serverLog } = main;
 
   /** The extension connects on its own once Firefox has started. */
-  let hasOwnTab = false;
+  let hasOwnTab = settings.newWindowsOff ?? false; // can't open one if it's switched off
   const waitForConnection = async () => {
     const deadline = Date.now() + 30_000;
     for (;;) {
