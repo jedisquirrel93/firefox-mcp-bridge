@@ -197,29 +197,33 @@ const withoutHash = (url) => url.split('#')[0];
  * @param {string | null} before  The address the tab was on, if any.
  * @param {number} since  When the load was started.
  */
-async function loadProblem(tab, requested, before, since) {
-  if (!originOf(tab.url) || !(await mayDescribe(tab.url))) return null;
-  let created;
-  try {
-    [created] = await browser.tabs.executeScript(tab.id, { code: 'performance.timeOrigin', runAt: 'document_start' });
-  } catch {
-    // One of Firefox's own pages: an error page, which keeps the address that
-    // failed, or a viewer. The icon tells which, but arrives a little later.
-    for (let i = 0; i < 10; i++) {
-      const icon = (await browser.tabs.get(tab.id)).favIconUrl;
-      if (icon) {
-        const isError = icon.startsWith('chrome://global/skin/icons/') && !icon.endsWith('/pdf.svg');
-        return isError ? 'Firefox could not load this address and is showing an error page.' : null;
-      }
-      await sleep(100);
+async function loadProblem(tabId, requested, before, since) {
+  for (let i = 0; i < 10; i++) {
+    if (i) await sleep(100);
+    const tab = await resolveTab(tabId);
+    // Firefox may show a blank page for a moment before an error page.
+    if (isBlank(tab.url)) continue;
+    if (!originOf(tab.url) || !(await mayDescribe(tab.url))) return null;
+    let page;
+    try {
+      const code = '({ origin: location.origin, created: performance.timeOrigin })';
+      [page] = await browser.tabs.executeScript(tabId, { code, runAt: 'document_start' });
+    } catch {
+      // One of Firefox's own pages: an error page, which keeps the address that
+      // failed, or a viewer. The icon tells which, but arrives a little later.
+      const icon = (await resolveTab(tabId)).favIconUrl;
+      if (!icon) continue;
+      const isError = icon.startsWith('chrome://global/skin/icons/') && !icon.endsWith('/pdf.svg');
+      return isError ? 'Firefox could not load this address and is showing an error page.' : null;
     }
+    if (page?.origin !== originOf(tab.url)) continue; // that blank page again
+    // Downloads and empty responses leave the old page in place. A redirect
+    // back to the same address looks alike, but makes a new document.
+    if (!before || tab.url !== before || withoutHash(new URL(requested).href) === withoutHash(before)) return null;
+    // Firefox rounds this time, by up to 17 ms when resisting fingerprinting.
+    if (page.created < since - 50) return 'The tab stayed on the page it was on: the address started a download or returned nothing to show.';
     return null;
   }
-  // Downloads and empty responses leave the old page in place. A redirect
-  // back to the same address looks alike, but makes a new document.
-  if (!before || tab.url !== before || withoutHash(new URL(requested).href) === withoutHash(before)) return null;
-  // Firefox rounds this time, by up to 17 ms when resisting fingerprinting.
-  if (created < since - 50) return 'The tab stayed on the page it was on: the address started a download or returned nothing to show.';
   return null;
 }
 
@@ -286,9 +290,8 @@ browser.tabs.onRemoved.addListener((tabId) => screenshotScale.delete(tabId));
 
 /** Describe a tab after a load. `url` is the address asked for, if there was one. */
 async function loadResult(tabId, { loaded, url, before = null, since }) {
-  let tab = await resolveTab(tabId);
-  const problem = url && !isBlank(url) && loaded ? await loadProblem(tab, url, before, since) : null;
-  tab = await resolveTab(tabId);
+  const problem = url && !isBlank(url) && loaded ? await loadProblem(tabId, url, before, since) : null;
+  const tab = await resolveTab(tabId);
   return { ...(await summariseTab(tab)), loaded: loaded && !problem, ...(problem ? { note: problem } : {}) };
 }
 
