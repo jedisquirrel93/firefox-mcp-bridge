@@ -71,7 +71,7 @@ npm install
 **1. Register the MCP server with Claude Code**
 
 ```sh
-claude mcp add firefox -- node "$PWD/server/src/index.js"
+claude mcp add -s user firefox -- node "$PWD/server/src/index.js"
 ```
 
 **2. Install the extension**
