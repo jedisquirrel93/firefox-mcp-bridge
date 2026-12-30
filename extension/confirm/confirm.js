@@ -11,7 +11,7 @@ if (params.get('origin') === 'tabs:') {
   document.getElementById('on').textContent = '';
   document.getElementById('origin').textContent = 'All open tabs';
   document.getElementById('hint').textContent =
-    'It will see the title and address of every open tab, and can switch to or close them. Reading a page still needs permission for its site.';
+    'It will see the title and address of every open tab, except in windows you have switched off, and can switch to or close them. Reading a page still needs permission for its site.';
 }
 
 for (const decision of ['deny', 'session', 'always']) {

@@ -16,13 +16,16 @@ const ref = z.string().regex(/^e\d+$/).describe('Element reference from read_pag
 export const TOOLS = [
   {
     name: 'list_tabs',
-    description: 'List open Firefox tabs with their ids, titles, URLs, and which one is active.',
+    description: 'List open Firefox tabs with their ids, titles, URLs, and which one is active. Leaves out windows where the user has switched the bridge off.',
     input: {},
   },
   {
     name: 'new_tab',
     description: 'Open a new tab, optionally at a URL, and make it active. "loaded" is false if the page failed to load.',
-    input: { url: z.string().optional().describe('URL to open. Blank tab if omitted.') },
+    input: {
+      url: z.string().optional().describe('URL to open. Blank tab if omitted.'),
+      windowId: z.number().int().optional().describe('Window to open it in, from list_tabs. Defaults to the focused window.'),
+    },
   },
   {
     name: 'select_tab',

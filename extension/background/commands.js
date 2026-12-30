@@ -3,6 +3,7 @@
 
 import { assertSession, currentSession } from './session.js';
 import { ensureAllowed, ensureTabsAllowed, isBlank, mayDescribe, originOf, PermissionError, restricted } from './sites.js';
+import { assertWindowOn, windowIsOn } from './windows.js';
 
 const NAV_TIMEOUT_MS = 30_000;
 const MAX_SCREENSHOT_WIDTH = 1600;
@@ -21,17 +22,40 @@ class CommandError extends Error {
 
 // ---------------------------------------------------------------- helpers
 
+/**
+ * Find a tab, and check that its window is switched on. Tabs can move between
+ * windows and the user can flip the switch at any time, so call this again
+ * after waiting for anything, just before acting on the tab.
+ */
 async function resolveTab(tabId) {
+  let tab;
   if (tabId != null) {
     try {
-      return await browser.tabs.get(tabId);
+      tab = await browser.tabs.get(tabId);
     } catch {
       throw new CommandError(`No tab with id ${tabId}. Use list_tabs to see open tabs.`, 'NO_TAB');
     }
+  } else {
+    [tab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab) throw new CommandError('No active tab found.', 'NO_TAB');
   }
-  const [tab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!tab) throw new CommandError('No active tab found.', 'NO_TAB');
+  assertWindowOn(tab.windowId);
   return tab;
+}
+
+/** The window to open a new tab in: the one asked for, or the focused one. */
+async function resolveWindow(windowId) {
+  if (windowId != null) {
+    const win = await browser.windows.get(windowId).catch(() => null);
+    if (win?.type !== 'normal') throw new CommandError(`No window with id ${windowId} that can hold new tabs. Use list_tabs to see windows.`, 'NO_WINDOW');
+    return win.id;
+  }
+  const focused = await browser.windows.getLastFocused().catch(() => null);
+  if (focused?.type === 'normal') return focused.id;
+  // A pop-up has the focus, and those can't hold more tabs.
+  const tabs = await browser.tabs.query({ active: true, windowType: 'normal' });
+  if (!tabs.length) throw new CommandError('No open window can hold a new tab.', 'NO_WINDOW');
+  return tabs.reduce((a, b) => (b.lastAccessed > a.lastAccessed ? b : a)).windowId;
 }
 
 function siteChanged() {
@@ -88,6 +112,7 @@ async function runAgent(tab, op, args = {}, replyMs = null) {
     const code = `location.origin === ${JSON.stringify(originOf(tab.url))}
       ? window.__fmbAgent.run(${JSON.stringify(op)}, ${JSON.stringify(args)})
       : { __siteChanged: true }`;
+    await resolveTab(tab.id); // the window may have been switched off meanwhile
     assertSession(tab.session);
     const running = browser.tabs.executeScript(tab.id, { code });
     const [result] = await (replyMs ? withTimeout(running, replyMs) : running);
@@ -95,7 +120,7 @@ async function runAgent(tab, op, args = {}, replyMs = null) {
     if (result && result.__error) throw new CommandError(result.__error, result.code || 'PAGE_ERROR');
     return result;
   } catch (err) {
-    if (err instanceof CommandError || err.code === 'CANCELLED') throw err;
+    if (err instanceof CommandError || err.code === 'CANCELLED' || err.code === 'WINDOW_OFF') throw err;
     throw new CommandError(`Couldn't run in the page: ${err.message}`, 'INJECTION_FAILED');
   }
 }
@@ -237,9 +262,10 @@ async function actAndSettle(tab, key, op, args) {
     return browser.tabs.get(id).catch(() => null);
   };
   const [after, ...newTabs] = await Promise.all([tab.id, ...opened].map(settled));
-  if (after) Object.assign(result, { navigated: after.url !== tab.url }, await titleAndUrl(after));
-  else result.tabClosed = true;
-  const stillOpen = newTabs.filter(Boolean);
+  if (!after) result.tabClosed = true;
+  else if (windowIsOn(after.windowId)) Object.assign(result, { navigated: after.url !== tab.url }, await titleAndUrl(after));
+  else result.note = 'The action was done, but the user has since switched the bridge off in this window.';
+  const stillOpen = newTabs.filter((t) => t && windowIsOn(t.windowId));
   if (stillOpen.length) result.openedTabs = await Promise.all(stillOpen.map(summariseTab));
   return result;
 }
@@ -271,16 +297,24 @@ async function loadResult(tabId, { loaded, url, before = null, since }) {
 export const commands = {
   async list_tabs() {
     await ensureTabsAllowed();
-    const tabs = await browser.tabs.query({});
-    return { tabs: await Promise.all(tabs.map(summariseTab)) };
+    const all = await browser.tabs.query({});
+    const tabs = all.filter((t) => windowIsOn(t.windowId));
+    return {
+      tabs: await Promise.all(tabs.map(summariseTab)),
+      ...(tabs.length < all.length ? { note: 'The user has switched the bridge off in some windows, so their tabs are not listed.' } : {}),
+    };
   },
 
-  async new_tab({ url }) {
-    if (!url || isBlank(url)) return summariseTab(await browser.tabs.create({ url: 'about:blank', active: true }));
+  async new_tab({ url, windowId }) {
+    // Chosen before any prompt, which would take the focus.
+    windowId = await resolveWindow(windowId);
+    assertWindowOn(windowId);
+    if (!url || isBlank(url)) return summariseTab(await browser.tabs.create({ url: 'about:blank', active: true, windowId }));
     url = withScheme(url);
     await ensureAllowed(url, 'open a page');
+    assertWindowOn(windowId);
     const since = Date.now();
-    const { id } = await browser.tabs.create({ url, active: true });
+    const { id } = await browser.tabs.create({ url, active: true, windowId });
     const loaded = await waitForLoad(id, { started: true });
     return loadResult(id, { loaded, url, since });
   },
@@ -346,14 +380,15 @@ export const commands = {
     try {
       info = await runAgent(tab, 'pageInfo');
     } catch (err) {
-      if (err.code === 'SITE_CHANGED' || err.code === 'CANCELLED') throw err;
+      if (['SITE_CHANGED', 'CANCELLED', 'WINDOW_OFF'].includes(err.code)) throw err;
       /* some pages can't be scripted; send the raw capture */
     }
+    const { windowId } = await resolveTab(tab.id);
     assertSession(tab.session);
-    const raw = await browser.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
-    // The capture is of whatever is showing, so check that's still this site.
+    const raw = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
+    // The capture is of whatever is showing, so check that's still this tab and site.
     const now = await resolveTab(tab.id);
-    if (!now.active || originOf(now.url) !== originOf(tab.url)) throw siteChanged();
+    if (now.windowId !== windowId || !now.active || originOf(now.url) !== originOf(tab.url)) throw siteChanged();
     const bitmap = await createImageBitmap(await (await fetch(raw)).blob());
     let width = info?.viewportWidth || bitmap.width;
     let height = info?.viewportHeight || bitmap.height;

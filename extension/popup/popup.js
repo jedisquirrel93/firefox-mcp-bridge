@@ -10,9 +10,13 @@ const STATUS_TEXT = {
   starting: 'Starting…',
 };
 
+let windowId; // the window this menu belongs to
+
 async function load() {
-  const s = await browser.storage.local.get(['enabled', 'token', 'port', 'alwaysAllowed']);
+  ({ id: windowId } = await browser.windows.getCurrent());
+  const s = await browser.storage.local.get(['enabled', 'newWindowsOff', 'token', 'port', 'alwaysAllowed']);
   $('enabled').checked = s.enabled ?? true;
+  $('new-windows-off').checked = s.newWindowsOff ?? false;
   $('token').value = s.token ?? '';
   $('port').value = s.port ?? 8765;
   renderSites($('allowed'), s.alwaysAllowed ?? [], removeAlways, 'None yet');
@@ -20,7 +24,8 @@ async function load() {
 }
 
 async function refreshStatus() {
-  const status = await browser.runtime.sendMessage({ type: 'getStatus' });
+  const status = await browser.runtime.sendMessage({ type: 'getStatus', windowId });
+  $('window-on').checked = status.windowOn;
   $('status').dataset.state = status.state;
   $('status-text').textContent = STATUS_TEXT[status.state] ?? status.state;
   const session = Object.entries(status.session ?? {}).map(([origin, d]) => ({ origin, tag: d === 'allow' ? 'allowed' : 'denied' }));
@@ -72,6 +77,13 @@ $('enabled').addEventListener('change', async (e) => {
   setTimeout(refreshStatus, 300);
 });
 
+$('window-on').addEventListener('change', async (e) => {
+  await browser.runtime.sendMessage({ type: 'setWindow', windowId, on: e.target.checked });
+  refreshStatus();
+});
+
+$('new-windows-off').addEventListener('change', (e) => browser.storage.local.set({ newWindowsOff: e.target.checked }));
+
 $('save').addEventListener('click', async () => {
   const port = Number($('port').value);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
@@ -89,5 +101,4 @@ $('show-token').addEventListener('click', () => {
   $('token').type = $('token').type === 'password' ? 'text' : 'password';
 });
 
-setInterval(refreshStatus, 1500);
-load();
+load().then(() => setInterval(refreshStatus, 1500));

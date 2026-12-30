@@ -19,6 +19,10 @@ header h1 {
   cursor: pointer;
 }
 
+h2 + .switch {
+  margin-top: 0;
+}
+
 .status {
   display: flex;
   align-items: center;
