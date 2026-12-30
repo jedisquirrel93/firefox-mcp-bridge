@@ -155,11 +155,16 @@ export async function launch({ alwaysAllowed, patch, firefoxArgs = [], startUrl 
   const { call, log: serverLog } = main;
 
   /** The extension connects on its own once Firefox has started. */
+  let hasOwnTab = false;
   const waitForConnection = async () => {
     const deadline = Date.now() + 30_000;
     for (;;) {
       try {
         await call('wait_for', { ms: 0 });
+        // On a slow machine, Firefox may still be opening its start page, which
+        // would replace whatever a test loads in that tab. So use another one.
+        if (!hasOwnTab) await call('new_tab');
+        hasOwnTab = true;
         return;
       } catch (err) {
         if (Date.now() > deadline) throw new Error(`never connected:\n${serverLog.join('')}\n${err.message}`);

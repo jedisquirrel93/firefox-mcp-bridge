@@ -46,7 +46,7 @@
       });
       document.getElementById('delayed').addEventListener('click', () => {
         console.warn('button clicked');
-        setTimeout(() => (document.getElementById('more').textContent = 'More content loaded'), 600);
+        setTimeout(() => (document.getElementById('more').textContent = 'More content loaded'), 1500);
       });
       setTimeout(() => {
         throw new Error('deliberate test error');
