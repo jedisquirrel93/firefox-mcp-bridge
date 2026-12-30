@@ -19,6 +19,15 @@ your pages unless the bridge is connected.
 └─────────────┘               └──────────────┘                           └───────────────────┘
 ```
 
+## Why I built this
+
+I wanted to connect an AI assistant to my browser without relying on a Google-based one,
+because I care about privacy and not being tracked. It was also an experiment: how well could
+I build a real extension by working with an AI model?
+
+Claude wrote most of the code. I chose the idea and direction, and kept pushing on testing and
+safety. I'm now studying the code in depth, and I plan to keep testing and improving it.
+
 ## Tools
 
 | Tool | What it does |
